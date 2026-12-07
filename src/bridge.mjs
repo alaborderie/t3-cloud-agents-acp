@@ -6,7 +6,7 @@ import * as path from "node:path";
 
 import { RpcError } from "./acp.mjs";
 import { parseBrief, resolveTarget, userRequest } from "./config.mjs";
-import { TERMINAL_STATUSES, finalSummary, initialStreamState, prUrlOf, step } from "./mapping.mjs";
+import { TERMINAL_STATUSES, errorOf, finalSummary, initialStreamState, prUrlOf, step } from "./mapping.mjs";
 import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
 
 /**
@@ -191,9 +191,10 @@ export function createBridge({ config, client, acp }) {
   /** @param {Session} session @param {Agent} agent @returns {Promise<PromptResult>} */
   async function finish(session, agent) {
     await linkPullRequest(session, prUrlOf(agent, session.stream.lastRun));
-    show(session, finalSummary(agent, session.stream.lastRun));
+    const error = errorOf(session.stream.statusError, session.stream.lastRun);
+    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError));
     if (agent.status === "failed") {
-      throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${session.stream.lastRun?.error ?? "see the thread"}`);
+      throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${error ?? "see the thread"}`);
     }
     return { stopReason: agent.status === "stopped" ? "cancelled" : "end_turn" };
   }

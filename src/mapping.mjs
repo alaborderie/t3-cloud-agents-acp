@@ -5,7 +5,7 @@
  * @typedef {{ seq: number, runId: string | null, event: { type: string, [key: string]: any } }} AgentEnvelope
  * @typedef {"queued" | "running" | "needs_input" | "succeeded" | "failed" | "stopped"} AgentStatus
  * @typedef {{ status: string, branch: string, pr_url: string | null, error: string | null }} RunFinished
- * @typedef {{ lastSeq: number, lastRun: RunFinished | null, costUsd: number }} StreamState
+ * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number }} StreamState
  * @typedef {{ sessionUpdate: string, [key: string]: unknown }} SessionUpdate
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
@@ -28,7 +28,7 @@ const TOOL_KINDS = {
 
 /** @returns {StreamState} */
 export function initialStreamState(lastSeq = -1) {
-  return { lastSeq, lastRun: null, costUsd: 0 };
+  return { lastSeq, lastRun: null, statusError: null, costUsd: 0 };
 }
 
 /** @param {string} text @returns {SessionUpdate} */
@@ -77,6 +77,7 @@ export function step(state, envelope) {
 
   switch (event.type) {
     case "run.started":
+      next.statusError = null;
       updates.push(
         thought(
           `Cloud run started: ${event.harness} ${event.model} (${event.effort}) on ${event.repo}, branch ${event.branch}.\n`,
@@ -136,11 +137,17 @@ export function step(state, envelope) {
         pr_url: event.pr_url ?? null,
         error: event.error ?? null,
       };
+      // This run's own error replaces any plugin-decided error from an earlier run.
+      next.statusError = null;
       break;
     case "agent.run_started":
+      next.statusError = null;
       if (event.reason !== "initial") updates.push(thought(`New cloud run started (${event.reason}).\n`));
       break;
     case "agent.status":
+      // The plugin decides some failures itself (the Job could not start, or the pod
+      // vanished) and sends them only here, without a run.finished.
+      next.statusError = event.status === "failed" ? event.error ?? null : null;
       if (event.status === "needs_input") signal = { type: "needs_input" };
       else if (TERMINAL_STATUSES.has(event.status)) signal = { type: "terminal", status: event.status };
       break;
@@ -157,16 +164,27 @@ export function step(state, envelope) {
 export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? null;
 
 /**
+ * The error to show for a failed run: one the plugin decided in `agent.status`, else the
+ * one a `run.finished` carried.
+ * @param {string | null | undefined} statusError
+ * @param {RunFinished | null} lastRun
+ * @returns {string | null}
+ */
+export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: string, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
+ * @param {string | null} [statusError]
  */
-export function finalSummary(agent, lastRun) {
+export function finalSummary(agent, lastRun, statusError) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
+  const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
-  if (agent.status !== "succeeded" && lastRun?.error) lines.push(`Error: ${lastRun.error}`);
+  if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
 }
