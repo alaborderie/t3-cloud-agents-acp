@@ -73,22 +73,22 @@ While a T3 turn is active, use T3's queued-message control for a follow-up. Back
 
 The final message gives the agent id, branch, and PR URL. The bridge also links the PR to the thread. **Stop** stops the cloud agent.
 
-## Launch a cloud agent from t3-hub
+## Launch a cloud agent from a parent thread
 
-The hub agent calls `delegate_task` itself, so the child nests under the hub thread:
+The parent thread's agent calls `delegate_task` itself, so the child nests under the parent thread:
 
 ```json
 {
 	"task": "<the brief>",
-	"title": "[<hub>/<task>#<n>]",
+	"title": "[<parent>/<task>#<n>]",
 	"target": { "providerInstanceId": "cloudAgent", "model": "sol" }
 }
 ```
 
 - **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
-- **Questions.** A question arrives in the hub thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
+- **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
-- **Result.** When the cloud agent finishes, the hub thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
+- **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
 - **Retry.** Send a message to the child thread after it finishes. The bridge posts it to `POST /agents/:id/messages`, which starts a new run on the same branch.
 - **Restart.** If T3 restarts during a run, it reloads the session. The bridge then resumes the event stream after the last event it showed.
 
