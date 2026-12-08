@@ -6,6 +6,7 @@
 // exit code is the number of FAILs.
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,7 +22,7 @@ const { values: opts } = parseArgs({
   },
 });
 const HOME = path.resolve(/** @type {string} */ (opts.home));
-if (HOME === path.join(os.homedir(), ".t3")) throw new Error("Refusing to use the live T3 home ~/.t3");
+await refuseLiveT3();
 const REPO = path.resolve(new URL("..", import.meta.url).pathname);
 const T3 = path.join(HOME, "bin", "t3");
 const BASE = `http://127.0.0.1:${opts.port}`;
@@ -68,6 +69,47 @@ async function waitFor(probe, what, timeoutMs = 90_000) {
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
     await sleep(500);
+  }
+}
+
+/** Resolves symlinks in the deepest existing part of a path, so a link into ~/.t3 is caught too. @param {string} target @returns {string} */
+function realish(target) {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    const parent = path.dirname(target);
+    return parent === target ? target : path.join(realish(parent), path.basename(target));
+  }
+}
+
+/** True unless a connection to 127.0.0.1:port is refused, which means nothing listens there. @param {number} port @returns {Promise<boolean>} */
+function portHeld(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port, timeout: 500 });
+    socket.once("connect", () => (socket.destroy(), resolve(true)));
+    socket.once("timeout", () => (socket.destroy(), resolve(true)));
+    socket.once("error", (error) => resolve(/** @type {NodeJS.ErrnoException} */ (error).code !== "ECONNREFUSED"));
+  });
+}
+
+/** Runs before anything is installed, written, or spawned: the proof must never reach the live T3 (~/.t3, port 3773) or a server it did not start. */
+async function refuseLiveT3() {
+  /** @param {string} message @returns {never} */
+  const refuse = (message) => (console.error(`t3-proof: refusing to run: ${message}`), process.exit(2));
+  const live = path.join(os.homedir(), ".t3");
+  for (const [home, liveHome] of [[HOME, live], [realish(HOME), realish(live)]]) {
+    const rel = path.relative(liveHome, home);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) refuse(`--home ${HOME} is the live T3 home ${live} or inside it. Pass a throwaway --home.`);
+  }
+  const ports = [["--port", opts.port], ["--fake-port", opts["fake-port"]]];
+  for (const [flag, value] of ports) {
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) refuse(`${flag} ${value} is not a port number.`);
+    if (port === 3773) refuse(`${flag} 3773 is the live T3 port. Pass another ${flag}.`);
+  }
+  if (opts.port === opts["fake-port"] || Number(opts.port) === Number(opts["fake-port"])) refuse(`--port and --fake-port are both ${opts.port}. They must differ.`);
+  for (const [flag, value] of ports) {
+    if (await portHeld(Number(value))) refuse(`${flag} ${value} already accepts connections on 127.0.0.1: another server holds it, a kept proof instance or the live T3. Stop it (kill -- -<pid> of the kept run) or pass another ${flag}.`);
   }
 }
 
