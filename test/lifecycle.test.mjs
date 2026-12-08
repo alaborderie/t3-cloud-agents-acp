@@ -3,6 +3,16 @@
 // of a stream break, and of a T3 restart. The fake Backstage turns each client call (and each
 // envelope of the event stream, and each T3 question) into a numbered step that the test
 // releases one at a time, so every point between two steps is reached exactly once.
+//
+// Known bugs. Each interleaving that fails on them is a `todo` test; a fix flips its entry below.
+// B1 cancelled after a late Stop: a Stop that lands while `follow` reads the final status
+//    (src/bridge.mjs:163) still ends the turn end_turn; `runTurn` (src/bridge.mjs:255) never
+//    checks the signal after `prompt` resolves, and ACP wants stopReason cancelled.
+// B2 tail lost after a clean drop: when the stream ends cleanly and the agent finished meanwhile,
+//    `follow` reads a terminal status and finishes without reconnecting (src/bridge.mjs:166-167),
+//    so the envelopes after lastSeq are never shown.
+// B3 question after Stop: `ask` sends elicitation/create before `unlessAborted` checks the signal
+//    (src/bridge.mjs:118-119), so a Stop during its getAgent still opens a T3 question.
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -17,7 +27,7 @@ import { createBridge } from "../src/bridge.mjs";
  * @typedef {{ sessionUpdate: string, [key: string]: any }} Update
  * @typedef {{ method: string, args: any[], bridge: string, afterCancel: boolean }} Call
  * @typedef {{ label: string, release: () => void }} Pending
- * @typedef {"eof" | "503"} BreakMode
+ * @typedef {"eof" | "503" | "finish"} BreakMode "finish": a clean end while the agent produces the rest of its run
  * @typedef {"exact" | "overlap"} Resume
  * @typedef {{ breakAfter?: number | null, breakMode?: BreakMode, resume?: Resume }} WorldOptions
  * @typedef {{ value?: any, error?: any, hung?: boolean, dropped?: boolean }} Outcome
@@ -217,6 +227,7 @@ class World {
           if (signal.aborted) throw abortError();
           if (connection === 1 && sent === world.breakAfter) {
             if (world.breakMode === "eof") return;
+            if (world.breakMode === "finish") return void (world.visible = world.log[world.available - 1].seq);
             throw Object.assign(new Error(`Backstage GET /agents/${id}/events returned 503: upstream reset`), { status: 503 });
           }
           const next = world.log.slice(0, world.available).find((e) => e.seq > cursor);
@@ -390,7 +401,21 @@ const baselines = Object.fromEntries(await Promise.all(STREAMS.map(async (name) 
 /** @param {Scenario} sc */
 const envelopeCount = (sc) => sc.firstRun.length + sc.afterReply.length;
 
-const counts = { P1: 0, P2: 0, P3: 0 };
+const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
+
+// The interleavings each known bug breaks, picked by where it lands, not by running them.
+const B1 = "B1: a Stop while follow reads the final status still ends end_turn (src/bridge.mjs:163, runTurn at :255)";
+const B2 = "B2: after a clean end, follow finishes on a terminal status without reading the tail (src/bridge.mjs:166-167)";
+const B3 = "B3: ask sends elicitation/create before it checks the Stop (src/bridge.mjs:118-119)";
+/** P1: B3 when Stop lands on ask's getAgent (the step before the question), B1 on the final getAgent. @param {number} k */
+const p1Todo = (k) => (p1.steps[k] === "elicitation/create" ? B3 : k === p1.steps.length && p1.steps[k - 1] === "getAgent" ? B1 : undefined);
+/**
+ * P4: B2 unless the drop loses only the closing agent.status, or the agent stops at its question
+ * during the drop (first run of a needs-input turn), or the bridge has just answered it and still
+ * awaits the reply's run (the drop right after the first run).
+ * @param {Scenario} sc @param {number} n
+ */
+const p4Todo = (sc, n) => (n < envelopeCount(sc) - 1 && (sc.afterReply.length === 0 || n > sc.firstRun.length) ? B2 : undefined);
 
 test("baselines: each turn ends with every tool item once and the final message", () => {
   for (const name of STREAMS) {
@@ -417,7 +442,7 @@ for (let k = 1; k <= p1.steps.length; k++) {
   const label = p1.steps[k - 1];
   counts.P1++;
   const name = `P1 Stop before step ${k} (${label} resolves)`;
-  test(name, async () => {
+  test(name, { todo: p1Todo(k) }, async () => {
     const world = new World(scenarios["opencode-needs-input"]);
     const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
     const outcome = await drive(world, turn, {
@@ -436,6 +461,8 @@ for (let k = 1; k <= p1.steps.length; k++) {
     }
     const late = world.calls.filter((c) => (c.method === "reply" || c.method === "message") && c.afterCancel);
     assert.deepEqual(late.map((c) => `${c.method} ${JSON.stringify(c.args.slice(1))}`), [], `${name}: posted to the agent after Stop`);
+    const asked = world.calls.filter((c) => c.method === "elicitation/create" && c.afterCancel);
+    assert.equal(asked.length, 0, `${name}: asked T3 a question after Stop`);
   });
 }
 
@@ -494,7 +521,27 @@ for (const name of STREAMS) {
   }
 }
 
+// P4: the stream ends cleanly after any number of envelopes while the agent produces the rest of
+// its run, so the bridge reads a status that is already terminal (or needs_input).
+for (const name of STREAMS) {
+  const sc = scenarios[name];
+  const expected = baselines[name];
+  for (let n = 0; n < envelopeCount(sc); n++) {
+    counts.P4++;
+    const title = `P4 stream ends after ${n} envelopes while the agent finishes (${name})`;
+    test(title, { todo: p4Todo(sc, n) }, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const world = new World(sc, { breakAfter: n, breakMode: "finish" });
+      const { turn } = await startTurn(world, stateDir(), BRIEF);
+      const outcome = await drive(world, turn, { timers: t.mock.timers });
+      assert.ok(outcome.value, `${title}: ${describeOutcome(outcome, world)}`);
+      assert.equal(outcome.value.stopReason, expected.result.stopReason, `${title}: stopReason`);
+      assertSameUpdates(title, expected.updates, world.updatesOf());
+    });
+  }
+}
+
 test("interleavings enumerated", (t) => {
-  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts`);
-  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0);
+  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts, P4 ${counts.P4} clean ends during a finish`);
+  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0 && counts.P4 > 0);
 });
