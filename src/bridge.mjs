@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { RpcError } from "./acp.mjs";
+import { RpcError, acpNotification, acpRequest, isRecord } from "./acp.mjs";
+import { BackstageError } from "./backstage.mjs";
 import { parseBrief, resolveTarget, userRequest } from "./config.mjs";
 import { TERMINAL_STATUSES, errorOf, finalSummary, initialStreamState, prUrlOf, step } from "./mapping.mjs";
 import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
@@ -14,6 +15,7 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./backstage.mjs").BackstageClient} BackstageClient
  * @typedef {import("./backstage.mjs").Agent} Agent
  * @typedef {import("./acp.mjs").Connection} Connection
+ * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
@@ -124,9 +126,11 @@ export function createBridge({ config, client, acp }) {
       }),
       signal,
     );
-    if (response?.action !== "accept") return "dismissed";
+    if (!isRecord(response) || response.action !== "accept") return "dismissed";
+    /** @type {Record<string, unknown>} */
+    const content = isRecord(response.content) ? response.content : {};
     for (const q of questions) {
-      const answer = response.content?.[q.questionId];
+      const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
         await client.reply(agentId, q.questionId, String(answer));
       }
@@ -167,7 +171,7 @@ export function createBridge({ config, client, acp }) {
         if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) return finish(session, latest);
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (/** @type {any} */ (error).status >= 400 && /** @type {any} */ (error).status < 500) throw error;
+        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
         if (++failures > MAX_STREAM_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
@@ -208,7 +212,7 @@ export function createBridge({ config, client, acp }) {
     return { stopReason: "end_turn" };
   }
 
-  /** @param {Session} session @param {any[]} blocks @param {AbortSignal} signal @returns {Promise<PromptResult>} */
+  /** @param {Session} session @param {ContentBlock[]} blocks @param {AbortSignal} signal @returns {Promise<PromptResult>} */
   async function prompt(session, blocks, signal) {
     const text = userRequest(blocks);
     if (session.agentId === null) {
@@ -246,7 +250,7 @@ export function createBridge({ config, client, acp }) {
     return follow(session, agent, false, signal);
   }
 
-  /** @param {Session} session @param {any[]} blocks @returns {Promise<PromptResult>} */
+  /** @param {Session} session @param {ContentBlock[]} blocks @returns {Promise<PromptResult>} */
   async function runTurn(session, blocks) {
     if (session.turn) throw new RpcError(-32600, `Session ${session.id} already has a running prompt`);
     const turn = new AbortController();
@@ -274,8 +278,9 @@ export function createBridge({ config, client, acp }) {
   }
 
   return {
-    /** @param {string} method @param {any} params */
-    async onRequest(method, params) {
+    /** @param {string} name @param {unknown} input */
+    async onRequest(name, input) {
+      const { method, params } = acpRequest(name, input);
       switch (method) {
         case "initialize":
           return {
@@ -291,7 +296,7 @@ export function createBridge({ config, client, acp }) {
           /** @type {Session} */
           const session = {
             id: `cas-${randomUUID()}`,
-            cwd: typeof params.cwd === "string" ? params.cwd : process.cwd(),
+            cwd: params.cwd ?? process.cwd(),
             modelId: config.defaultModel,
             agentId: null,
             stream: initialStreamState(),
@@ -304,36 +309,37 @@ export function createBridge({ config, client, acp }) {
           return { sessionId: session.id, models: models(session.modelId) };
         }
         case "session/load": {
-          const id = String(params.sessionId);
+          const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
           sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {
-          const session = sessionOf(String(params.sessionId));
-          modelFields(String(params.modelId));
-          session.modelId = String(params.modelId);
+          const session = sessionOf(params.sessionId);
+          modelFields(params.modelId);
+          session.modelId = params.modelId;
           store.save(session);
           return {};
         }
         case "session/prompt":
-          return runTurn(sessionOf(String(params.sessionId)), params.prompt ?? []);
+          return runTurn(sessionOf(params.sessionId), params.prompt);
         case "session/close":
-          sessions.get(String(params.sessionId))?.turn?.abort();
-          sessions.delete(String(params.sessionId));
+          sessions.get(params.sessionId)?.turn?.abort();
+          sessions.delete(params.sessionId);
           return {};
         case "authenticate":
         case "session/set_mode":
           return {};
         default:
-          throw new RpcError(-32601, `Method not found: ${method}`);
+          throw new RpcError(-32601, `Method not found: ${name}`);
       }
     },
-    /** @param {string} method @param {any} params */
-    onNotification(method, params) {
-      if (method !== "session/cancel") return;
-      const session = sessions.get(String(params.sessionId));
+    /** @param {string} name @param {unknown} input */
+    onNotification(name, input) {
+      const notification = acpNotification(name, input);
+      if (notification === null) return;
+      const session = sessions.get(notification.params.sessionId);
       if (session) void cancel(session);
     },
   };

@@ -9,6 +9,7 @@ import * as path from "node:path";
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
  * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
  * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -32,7 +33,7 @@ export function loadConfig(argv, env) {
     (flag >= 0 ? argv[flag + 1] : undefined) ??
     env.CLOUD_AGENT_ACP_CONFIG ??
     path.join(os.homedir(), ".config", "cloud-agent-acp", "config.json");
-  /** @type {Record<string, any>} */
+  /** @type {ConfigFile} */
   const raw = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
   const tokenFile = env.CLOUD_AGENTS_TOKEN_FILE ?? raw.tokenFile;
   const token = env.CLOUD_AGENTS_TOKEN ?? (tokenFile ? readTrimmed(tokenFile) : raw.token);

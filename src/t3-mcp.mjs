@@ -1,5 +1,6 @@
 // @ts-check
 // Calls T3's MCP tools from an ACP agent that T3 started.
+import { isRecord } from "./acp.mjs";
 
 /** @typedef {{ url: string, authorization: string }} T3McpEndpoint */
 
@@ -9,8 +10,12 @@
  * @param {unknown} servers @returns {T3McpEndpoint | null}
  */
 export function t3McpEndpoint(servers) {
-  for (const server of Array.isArray(servers) ? servers : []) {
-    const env = Object.fromEntries((Array.isArray(server?.env) ? server.env : []).map((/** @type {any} */ e) => [e?.name, e?.value]));
+  /** @type {unknown[]} */
+  const list = Array.isArray(servers) ? servers : [];
+  for (const server of list) {
+    /** @type {unknown[]} */
+    const entries = isRecord(server) && Array.isArray(server.env) ? server.env : [];
+    const env = Object.fromEntries(entries.map((e) => (isRecord(e) ? [String(e.name), e.value] : ["undefined", undefined])));
     if (typeof env.T3_ACP_MCP_ENDPOINT === "string") {
       return { url: env.T3_ACP_MCP_ENDPOINT, authorization: String(env.T3_ACP_MCP_AUTHORIZATION ?? "") };
     }
@@ -21,7 +26,7 @@ export function t3McpEndpoint(servers) {
 /**
  * Calls one tool over MCP streamable HTTP. Rejects on an HTTP, JSON-RPC, or tool error.
  * @param {T3McpEndpoint} endpoint @param {string} tool @param {unknown} args
- * @returns {Promise<{ content?: { type: string, text?: string }[], structuredContent?: any, isError?: boolean }>}
+ * @returns {Promise<unknown>} the tool's result, which the caller does not read
  */
 export async function callT3Tool(endpoint, tool, args, timeoutMs = 15_000) {
   const signal = AbortSignal.timeout(timeoutMs);
@@ -39,16 +44,19 @@ export async function callT3Tool(endpoint, tool, args, timeoutMs = 15_000) {
     const json = raw.trimStart().startsWith("{")
       ? raw
       : raw.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("");
-    /** @type {any} */
+    /** @type {unknown} */
     const message = json ? JSON.parse(json) : null;
-    if (message?.error) throw new Error(`T3 MCP ${tool}: ${message.error.message}`);
-    return { session: res.headers.get("mcp-session-id") ?? session, result: message?.result };
+    const error = isRecord(message) ? message.error : undefined;
+    if (error) throw new Error(`T3 MCP ${tool}: ${isRecord(error) ? error.message : undefined}`);
+    return { session: res.headers.get("mcp-session-id") ?? session, result: isRecord(message) ? message.result : undefined };
   };
   const init = await post({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cloud-agent-acp", version: "1" } } }, null);
   await post({ method: "notifications/initialized" }, init.session);
   const { result } = await post({ id: 2, method: "tools/call", params: { name: tool, arguments: args } }, init.session);
-  if (result?.isError) {
-    throw new Error(`T3 MCP ${tool}: ${(result.content ?? []).map((/** @type {any} */ c) => c.text ?? "").join(" ").slice(0, 300)}`);
+  if (isRecord(result) && result.isError) {
+    /** @type {unknown[]} */
+    const content = Array.isArray(result.content) ? result.content : [];
+    throw new Error(`T3 MCP ${tool}: ${content.map((c) => (isRecord(c) ? c.text ?? "" : "")).join(" ").slice(0, 300)}`);
   }
   return result;
 }
