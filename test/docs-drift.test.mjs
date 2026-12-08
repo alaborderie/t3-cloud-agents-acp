@@ -224,10 +224,12 @@ test("the ACP table in docs/reference.md lists every method the bridge handles",
   const src = read(BRIDGE_SRC);
   const request = between(src, /async onRequest\(/, /\n {4}\},?\n/);
   const notification = between(src, /onNotification\(/, /\n {4}\},?\n/);
-  /** @type {Map<string, number>} */
+  const acpSrc = read("src/acp.mjs");
+  /** @type {Map<string, string>} method -> where it is handled */
   const methods = new Map();
-  for (const m of request.body.matchAll(/\bcase\s+"([^"]+)":/g)) methods.set(m[1], lineOf(src, request.offset + m.index));
-  for (const m of notification.body.matchAll(/method\s*!==\s*"([^"]+)"/g)) methods.set(m[1], lineOf(src, notification.offset + m.index));
+  for (const m of request.body.matchAll(/\bcase\s+"([^"]+)":/g)) methods.set(m[1], `line ${lineOf(src, request.offset + m.index)}`);
+  for (const m of notification.body.matchAll(/method\s*!==\s*"([^"]+)"/g)) methods.set(m[1], `line ${lineOf(src, notification.offset + m.index)}`);
+  for (const m of acpSrc.matchAll(/method\s*!==\s*"([^"]+)"/g)) methods.set(m[1], `src/acp.mjs:${lineOf(acpSrc, m.index)}`);
   assert.ok(methods.size >= 5, `${BRIDGE_SRC}: found only ${methods.size} handled methods, so the parser is wrong`);
 
   const { headerLine, rows } = table(REFERENCE, "ACP from T3");
@@ -239,7 +241,7 @@ test("the ACP table in docs/reference.md lists every method the bridge handles",
   const problems = [];
   for (const [method, line] of methods) {
     if (!docMethods.has(method)) {
-      problems.push(drift({ doc: REFERENCE, line: headerLine, claim: `an ACP table with no row for \`${method}\``, codeFile: BRIDGE_SRC, code: `a handler for ${method} at line ${line}` }));
+      problems.push(drift({ doc: REFERENCE, line: headerLine, claim: `an ACP table with no row for \`${method}\``, codeFile: BRIDGE_SRC, code: `a handler for ${method} at ${line}` }));
     }
   }
   for (const [method, line] of docMethods) {
