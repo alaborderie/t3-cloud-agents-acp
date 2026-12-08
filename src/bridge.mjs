@@ -104,6 +104,7 @@ export function createBridge({ config, client, acp }) {
     const agent = await client.getAgent(agentId);
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
+    if (signal.aborted) throw new Cancelled();
     const properties = Object.fromEntries(
       questions.map((q, index) => [
         q.questionId,
@@ -252,7 +253,8 @@ export function createBridge({ config, client, acp }) {
     const turn = new AbortController();
     session.turn = turn;
     try {
-      return await prompt(session, blocks, turn.signal);
+      const result = await prompt(session, blocks, turn.signal);
+      return turn.signal.aborted ? { stopReason: "cancelled" } : result;
     } catch (error) {
       if (error instanceof Cancelled || turn.signal.aborted) return { stopReason: "cancelled" };
       throw error;
