@@ -17,7 +17,7 @@ npm test
 node scripts/t3-proof.mjs --keep
 ```
 
-`npm test` runs the mapping tests and the stdio tests (about 3 s). The proof does the rest:
+`npm test` runs the mapping tests, the stdio tests, and the plugin-contract tests, which run the bridge against a local server that speaks the real plugin's framing, statuses, and errors (about 6 s). The proof does the rest:
 
 - It installs T3 0.1.7 into `~/t3-acp-proof`, unless that version is already there. This needs network access to `t3.codes` and GitHub.
 - It writes `~/t3-acp-proof/userdata/settings.json` with two providers: `cloudAgent` (the bridge) and `scriptedParent` (`test/t3/scripted-parent.mjs`). The scripted parent turns each JSON message into one T3 MCP tool call, so no paid model is needed.
