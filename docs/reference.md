@@ -38,6 +38,8 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 
 | ACP from T3 | Backstage call |
 | --- | --- |
+| `initialize` | none. The bridge answers that it can `session/load`, takes no images or audio, and needs no authentication. |
+| `authenticate` | none. The bridge returns an empty result. |
 | `session/new` | none. The bridge stores a new session with no agent. |
 | first `session/prompt` | `POST /agents`, then `GET /agents/:id/events` |
 | `session/prompt` after the agent finished | `POST /agents/:id/messages` `{text}`, then the event stream |
@@ -46,6 +48,9 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | elicitation answer | `POST /agents/:id/reply` `{questionId, answer}`, once for each question |
 | `session/cancel` | `POST /agents/:id/stop` |
 | `session/load` | none. The bridge reads the stored session. The next prompt resumes with `?after=<last seq>`. |
+| `session/set_model` | none. The bridge rejects an unknown model id and stores the id for the session's next agent. A session that already has an agent keeps that agent's model. |
+| `session/set_mode` | none. The bridge returns an empty result. |
+| `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
 
 ## Backstage events to T3
 
