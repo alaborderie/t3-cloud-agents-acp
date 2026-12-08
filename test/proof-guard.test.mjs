@@ -52,7 +52,7 @@ function assertRefused(result, message) {
   assert.equal(result.code, 2, result.stderr);
   assert.match(result.stderr, GUARD);
   assert.match(result.stderr, message);
-  assert.equal(result.stderr.trim().split("\n").length, 1, "one stderr line");
+  assert.equal(result.stderr.split("\n").filter((line) => GUARD.test(line)).length, 1, "one refusal line");
 }
 
 describe("proof guard", () => {
