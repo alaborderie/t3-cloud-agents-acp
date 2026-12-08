@@ -147,6 +147,7 @@ export function createBridge({ config, client, acp }) {
       awaitingRun = true;
     }
     let failures = 0;
+    let tailRead = false;
     for (;;) {
       try {
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
@@ -156,6 +157,7 @@ export function createBridge({ config, client, acp }) {
           store.save(session);
           failures = 0;
           awaitingRun = false;
+          tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
@@ -165,7 +167,11 @@ export function createBridge({ config, client, acp }) {
           }
         }
         const latest = await client.getAgent(agentId);
-        if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) return finish(session, latest);
+        if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
+          if (tailRead) return finish(session, latest);
+          tailRead = true;
+          continue;
+        }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
         if (/** @type {any} */ (error).status >= 400 && /** @type {any} */ (error).status < 500) throw error;
