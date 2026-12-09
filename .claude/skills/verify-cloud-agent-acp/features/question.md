@@ -16,7 +16,7 @@ When the cloud agent ends a run with a blocking question, the child shows a T3 q
 
 ## Driving it with t3-proof
 
-- **Wake.** Run `node scripts/t3-proof.mjs`. The check `the cloud agent's question woke the parent thread` passes.
+- **Wake.** In the `--keep` run's output, or in `checks.txt` of its evidence folder, the check `the cloud agent's question woke the parent thread` passes.
 - **Read.** The check `the parent reads the question with its options` shows `Should I delete README.md?` with options `yes` and `no`.
 - **Reply.** The check `the answer reached POST /agents/<id>/reply` shows `{"questionId":"ask-1","answer":"yes"}`.
 - **Resume.** The result check for this child passes. See [delegate.md](delegate.md).

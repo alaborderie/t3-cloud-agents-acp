@@ -19,7 +19,7 @@ A parent thread delegates a brief to the `cloudAgent` provider. A child thread a
 
 ## Driving it with t3-proof
 
-- **Delegate.** Run `node scripts/t3-proof.mjs`. The `delegate_task to the cloudAgent provider created a child thread` check passes.
+- **Delegate.** In the `--keep` run's output, or in `checks.txt` of its evidence folder, the `delegate_task to the cloudAgent provider created a child thread` check passes.
 - **Nesting.** The checks `the child is a subagent of the parent thread` and `the top-level thread list shows the parent and not the nested child` pass.
 - **Create request.** The check `POST /agents uses the project's origin repo and the selected tier` shows `repo: alaborderie/cloud-agent-runner-sandbox` and `tier: flash`.
 - **Stream.** The check `the child shows streamed text and tool items` lists `command_execution`, `file_change`, and `assistant_message` items.
