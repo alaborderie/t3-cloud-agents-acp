@@ -17,7 +17,7 @@ npm test
 node scripts/t3-proof.mjs --keep
 ```
 
-`npm test` runs the mapping tests, the stdio tests, and the plugin-contract tests, which run the bridge against a local server that speaks the real plugin's framing, statuses, and errors (about 6 s). The proof does the rest:
+Run `npm test` before you start the kept instance: its proof-guard tests fail while a kept proof holds port 47811. `npm test` runs every `test/*.test.mjs` file (hundreds of tests, about 6 s): the mapping and stdio tests, the plugin-contract tests, which run the bridge against a local server that speaks the real plugin's framing, statuses, and errors, the lifecycle tests, which stop and restart the bridge at every step, and the reconnect, proof-guard, no-`any`, and docs-drift checks. The proof does the rest:
 
 - It installs T3 0.1.7 into `~/t3-acp-proof`, unless that version is already there. This needs network access to `t3.codes` and GitHub.
 - It writes `~/t3-acp-proof/userdata/settings.json` with two providers: `cloudAgent` (the bridge) and `scriptedParent` (`test/t3/scripted-parent.mjs`). The scripted parent turns each JSON message into one T3 MCP tool call, so no paid model is needed.
@@ -40,7 +40,7 @@ If a port is held by a process this run did not start, stop. Do not drive or kil
 
 ## Drive
 
-Run `node scripts/t3-proof.mjs`. It runs every check in [features/](features/README.md) except restart and the top-level thread, and it exits with the number of failed checks.
+The `--keep` run in Launch already ran every check in [features/](features/README.md) except restart and the top-level thread, and it exits with the number of failed checks. Its PASS lines are also in `evidence/<timestamp>/checks.txt`. A second `node scripts/t3-proof.mjs` is refused while the kept instance holds ports 47811 or 7480, so kill the kept pids first or pass other `--port` and `--fake-port` values.
 
 To drive one step by hand on a kept instance, send JSON tool calls to the parent thread that the script printed:
 
@@ -57,7 +57,7 @@ To see the UI, pair a browser with `$T3 pair --base-dir $H` and open the parent 
 Each run writes `~/t3-acp-proof/evidence/<timestamp>/`, and cleanup keeps it:
 
 - `checks.txt` holds every PASS or FAIL line with its evidence.
-- `fake-requests.jsonl` holds every request the fake Backstage received. The Authorization header is not included.
+- `fake-requests.jsonl` holds every request the fake Backstage received, one JSON object per line, after a first line that says where the fake listens. The Authorization header is not included.
 
 A proof must show these side effects in `fake-requests.jsonl`:
 
