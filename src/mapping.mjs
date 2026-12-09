@@ -2,19 +2,67 @@
 // Pure translation from Backstage agent events to ACP session updates.
 
 /**
- * @typedef {{ seq: number, runId: string | null, event: { type: string, [key: string]: any } }} AgentEnvelope
- * @typedef {"queued" | "running" | "needs_input" | "succeeded" | "failed" | "stopped"} AgentStatus
- * @typedef {{ status: string, branch: string, pr_url: string | null, error: string | null }} RunFinished
+ * Backstage agent events, as docs/reference.md and test/fixtures/streams show them. Runner
+ * events (`run.*`, `assistant.message`, `tool.*`, ...) use snake_case fields; the plugin's own
+ * `agent.*` events use camelCase.
+ * @typedef {"queued" | "running" | "needs_input" | "waiting" | "succeeded" | "failed" | "stopped"} AgentStatus
+ *   `waiting` is a hub agent waiting on its children.
+ * @typedef {"succeeded" | "failed" | "cancelled" | "needs_input"} RunStatus how one runner run ended
+ * @typedef {{ type: "run.started", harness: string, model: string, effort: string, repo: string, base?: string, branch: string, runner_version?: string, harness_version?: string | null }} RunStartedEvent
+ * @typedef {{ type: "assistant.message", text: string, parent_call_id?: string | null }} AssistantMessageEvent
+ * @typedef {{ type: "tool.call", call_id: string, name: string, kind: string, input: unknown, parent_call_id?: string | null }} ToolCallEvent
+ * @typedef {{ type: "tool.result", call_id: string, is_error: boolean, output: string, truncated?: boolean, parent_call_id?: string | null }} ToolResultEvent
+ * @typedef {{ type: "question", question_id: string, question: string, options?: string[], blocking: boolean, source?: string }} QuestionEvent
+ * @typedef {{ type: "usage", input_tokens: number, output_tokens: number, cached_input_tokens?: number, reasoning_tokens?: number, cost_usd?: number | null }} UsageEvent
+ * @typedef {{ type: "rate_limit", status: string, window?: string | null, resets_at?: string | null, utilization?: number | null, message?: string | null }} RateLimitEvent
+ * @typedef {{ type: "log", level: string, source: string, message: string }} LogEvent
+ * @typedef {{ type: "run.finished", status: RunStatus, branch: string, pr_url?: string | null, error?: string | null, exit_code?: number, head_sha?: string, pushed?: boolean, duration_ms?: number }} RunFinishedEvent
+ * @typedef {{ type: "agent.run_started", runId: string, reason: "initial" | "reply" | "message" }} AgentRunStartedEvent
+ * @typedef {{ type: "agent.status", status: AgentStatus, error?: string | null }} AgentStatusEvent
+ * @typedef {RunStartedEvent | AssistantMessageEvent | ToolCallEvent | ToolResultEvent | QuestionEvent | UsageEvent | RateLimitEvent | LogEvent | RunFinishedEvent | AgentRunStartedEvent | AgentStatusEvent} KnownAgentEvent
+ * @typedef {{ type: string, [key: string]: unknown }} UnknownAgentEvent an event type the bridge ignores, such as `skills.ready` or `agent.wake`
+ * @typedef {KnownAgentEvent | UnknownAgentEvent} AgentEvent
+ * @typedef {{ seq: number, runId: string | null, event: AgentEvent }} AgentEnvelope
+ *
+ * The ACP session updates the bridge sends.
+ * @typedef {{ type: "text", text: string }} TextContent
+ * @typedef {"execute" | "read" | "edit" | "search" | "fetch" | "think" | "other"} ToolKind
+ * @typedef {"pending" | "in_progress" | "completed" | "failed"} ToolCallStatus
+ * @typedef {{ sessionUpdate: "agent_message_chunk", content: TextContent }} AgentMessageChunk
+ * @typedef {{ sessionUpdate: "agent_thought_chunk", content: TextContent }} AgentThoughtChunk
+ * @typedef {{ sessionUpdate: "tool_call", toolCallId: string, title: string, kind: ToolKind, status: ToolCallStatus, rawInput: unknown }} ToolCallUpdate
+ * @typedef {{ sessionUpdate: "tool_call_update", toolCallId: string, status: ToolCallStatus, content: { type: "content", content: TextContent }[], rawOutput: unknown }} ToolCallUpdateUpdate
+ * @typedef {{ sessionUpdate: "usage_update", used: number, size: number, cost?: { amount: number, currency: "USD" } }} UsageUpdate
+ * @typedef {AgentMessageChunk | AgentThoughtChunk | ToolCallUpdate | ToolCallUpdateUpdate | UsageUpdate} SessionUpdate
+ *
+ * @typedef {{ status: RunStatus, branch: string, pr_url: string | null, error: string | null }} RunFinished
  * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number }} StreamState
- * @typedef {{ sessionUpdate: string, [key: string]: unknown }} SessionUpdate
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
  */
 
-/** @type {ReadonlySet<string>} */
+/** @type {ReadonlySet<AgentStatus>} */
 export const TERMINAL_STATUSES = new Set(["succeeded", "failed", "stopped"]);
 
-/** @type {Readonly<Record<string, string>>} */
+/** @type {Readonly<Record<KnownAgentEvent["type"], true>>} */
+const KNOWN_EVENTS = {
+  "run.started": true,
+  "assistant.message": true,
+  "tool.call": true,
+  "tool.result": true,
+  question: true,
+  usage: true,
+  rate_limit: true,
+  log: true,
+  "run.finished": true,
+  "agent.run_started": true,
+  "agent.status": true,
+};
+
+/** @param {AgentEvent} event @returns {event is KnownAgentEvent} */
+const isKnownEvent = (event) => Object.hasOwn(KNOWN_EVENTS, event.type);
+
+/** @type {Readonly<Record<string, ToolKind>>} */
 const TOOL_KINDS = {
   shell: "execute",
   read: "read",
@@ -31,10 +79,10 @@ export function initialStreamState(lastSeq = -1) {
   return { lastSeq, lastRun: null, statusError: null, costUsd: 0 };
 }
 
-/** @param {string} text @returns {SessionUpdate} */
+/** @param {string} text @returns {AgentMessageChunk} */
 const message = (text) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
-/** @param {string} text @returns {SessionUpdate} */
+/** @param {string} text @returns {AgentThoughtChunk} */
 const thought = (text) => ({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
 
 /** @param {string | null} runId @param {string} callId */
@@ -49,11 +97,13 @@ const oneLine = (value) => {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 };
 
-/** @param {string} name @param {any} input */
+/** @param {string} name @param {unknown} input */
 function toolTitle(name, input) {
   if (input && typeof input === "object") {
+    const fields = /** @type {Record<string, unknown>} */ (input);
     for (const key of ["command", "file_path", "path", "pattern", "query", "url", "description"]) {
-      if (typeof input[key] === "string" && input[key].trim()) return oneLine(input[key]);
+      const value = fields[key];
+      if (typeof value === "string" && value.trim()) return oneLine(value);
     }
   }
   return name;
@@ -69,13 +119,14 @@ function toolTitle(name, input) {
 export function step(state, envelope) {
   if (envelope.seq <= state.lastSeq) return { state, updates: [], signal: null };
   const next = { ...state, lastSeq: envelope.seq };
-  const { runId, event } = envelope;
+  const { runId } = envelope;
+  const event = isKnownEvent(envelope.event) ? envelope.event : null;
   /** @type {SessionUpdate[]} */
   const updates = [];
   /** @type {StreamSignal | null} */
   let signal = null;
 
-  switch (event.type) {
+  switch (event?.type) {
     case "run.started":
       next.statusError = null;
       updates.push(
@@ -174,7 +225,7 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
 
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
- * @param {{ id: string, status: string, branch?: string, prUrl?: string | null }} agent
+ * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
  */
