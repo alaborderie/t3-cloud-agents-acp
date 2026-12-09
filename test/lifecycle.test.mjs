@@ -3,16 +3,6 @@
 // of a stream break, and of a T3 restart. The fake Backstage turns each client call (and each
 // envelope of the event stream, and each T3 question) into a numbered step that the test
 // releases one at a time, so every point between two steps is reached exactly once.
-//
-// Known bugs. Each interleaving that fails on them is a `todo` test; a fix flips its entry below.
-// B1 cancelled after a late Stop: a Stop that lands while `follow` reads the final status
-//    (src/bridge.mjs:163) still ends the turn end_turn; `runTurn` (src/bridge.mjs:255) never
-//    checks the signal after `prompt` resolves, and ACP wants stopReason cancelled.
-// B2 tail lost after a clean drop: when the stream ends cleanly and the agent finished meanwhile,
-//    `follow` reads a terminal status and finishes without reconnecting (src/bridge.mjs:166-167),
-//    so the envelopes after lastSeq are never shown.
-// B3 question after Stop: `ask` sends elicitation/create before `unlessAborted` checks the signal
-//    (src/bridge.mjs:118-119), so a Stop during its getAgent still opens a T3 question.
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -403,20 +393,6 @@ const envelopeCount = (sc) => sc.firstRun.length + sc.afterReply.length;
 
 const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
 
-// The interleavings each known bug breaks, picked by where it lands, not by running them.
-const B1 = "B1: a Stop while follow reads the final status still ends end_turn (src/bridge.mjs:163, runTurn at :255)";
-const B2 = "B2: after a clean end, follow finishes on a terminal status without reading the tail (src/bridge.mjs:166-167)";
-const B3 = "B3: ask sends elicitation/create before it checks the Stop (src/bridge.mjs:118-119)";
-/** P1: B3 when Stop lands on ask's getAgent (the step before the question), B1 on the final getAgent. @param {number} k */
-const p1Todo = (k) => (p1.steps[k] === "elicitation/create" ? B3 : k === p1.steps.length && p1.steps[k - 1] === "getAgent" ? B1 : undefined);
-/**
- * P4: B2 unless the drop loses only the closing agent.status, or the agent stops at its question
- * during the drop (first run of a needs-input turn), or the bridge has just answered it and still
- * awaits the reply's run (the drop right after the first run).
- * @param {Scenario} sc @param {number} n
- */
-const p4Todo = (sc, n) => (n < envelopeCount(sc) - 1 && (sc.afterReply.length === 0 || n > sc.firstRun.length) ? B2 : undefined);
-
 test("baselines: each turn ends with every tool item once and the final message", () => {
   for (const name of STREAMS) {
     const { result, updates, world } = baselines[name];
@@ -442,7 +418,7 @@ for (let k = 1; k <= p1.steps.length; k++) {
   const label = p1.steps[k - 1];
   counts.P1++;
   const name = `P1 Stop before step ${k} (${label} resolves)`;
-  test(name, { todo: p1Todo(k) }, async () => {
+  test(name, async () => {
     const world = new World(scenarios["opencode-needs-input"]);
     const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
     const outcome = await drive(world, turn, {
@@ -529,7 +505,7 @@ for (const name of STREAMS) {
   for (let n = 0; n < envelopeCount(sc); n++) {
     counts.P4++;
     const title = `P4 stream ends after ${n} envelopes while the agent finishes (${name})`;
-    test(title, { todo: p4Todo(sc, n) }, async (t) => {
+    test(title, async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout"] });
       const world = new World(sc, { breakAfter: n, breakMode: "finish" });
       const { turn } = await startTurn(world, stateDir(), BRIEF);
