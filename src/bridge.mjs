@@ -106,6 +106,7 @@ export function createBridge({ config, client, acp }) {
     const agent = await client.getAgent(agentId);
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
+    if (signal.aborted) throw new Cancelled();
     const properties = Object.fromEntries(
       questions.map((q, index) => [
         q.questionId,
@@ -150,6 +151,7 @@ export function createBridge({ config, client, acp }) {
       awaitingRun = true;
     }
     let failures = 0;
+    let tailRead = false;
     for (;;) {
       try {
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
@@ -159,6 +161,7 @@ export function createBridge({ config, client, acp }) {
           store.save(session);
           failures = 0;
           awaitingRun = false;
+          tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
@@ -168,7 +171,11 @@ export function createBridge({ config, client, acp }) {
           }
         }
         const latest = await client.getAgent(agentId);
-        if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) return finish(session, latest);
+        if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
+          if (tailRead) return finish(session, latest);
+          tailRead = true;
+          continue;
+        }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
         if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
@@ -256,7 +263,8 @@ export function createBridge({ config, client, acp }) {
     const turn = new AbortController();
     session.turn = turn;
     try {
-      return await prompt(session, blocks, turn.signal);
+      const result = await prompt(session, blocks, turn.signal);
+      return turn.signal.aborted ? { stopReason: "cancelled" } : result;
     } catch (error) {
       if (error instanceof Cancelled || turn.signal.aborted) return { stopReason: "cancelled" };
       throw error;
