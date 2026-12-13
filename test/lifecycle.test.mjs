@@ -183,6 +183,13 @@ class World {
     });
   }
 
+  /** Backstage commits the answer and starts the next run. */
+  acceptReply() {
+    this.replied = true;
+    this.available = this.log.length;
+    this.wake();
+  }
+
   client() {
     const world = this;
     return {
@@ -201,9 +208,7 @@ class World {
         world.record("reply", [id, questionId, answer]);
         return world.call("reply", `/agents/${id}/reply`, () => {
           if (world.replied) throw new BackstageError("POST", `/agents/${id}/reply`, 409, `Question ${questionId} already has an answer`);
-          world.replied = true;
-          world.available = world.log.length;
-          world.wake();
+          world.acceptReply();
           return null;
         });
       },
@@ -565,6 +570,44 @@ test("P5 an outage that never ends fails the turn instead of leaving it in Worki
   const { turn } = await startTurn(world, stateDir(), BRIEF);
   const outcome = await drive(world, turn, { timers: t.mock.timers, before: (_, label) => void (label === "reply" && (world.down = Infinity)) });
   assert.match(outcome.error?.message ?? describeOutcome(outcome, world), /returned 502/);
+});
+
+test("P5 a first reply that Backstage commits only after the retry read the agent does not fail the turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios["opencode-needs-input"]);
+  const { turn } = await startTurn(world, stateDir(), BRIEF);
+  let replies = 0;
+  const outcome = await drive(world, turn, {
+    timers: t.mock.timers,
+    before(_, label) {
+      if (label !== "reply") return;
+      if (++replies === 1) world.down = 1;
+      else world.acceptReply();
+    },
+  });
+  assert.equal(outcome.value?.stopReason, p1.result.stopReason, describeOutcome(outcome, world));
+  assert.equal(replies, 2, "the retry got the 409");
+  assertSameUpdates("late commit", p1.updates, world.updatesOf());
+});
+
+test("P5 Stop while a follow-up prompt waits for Backstage sends no message", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios.claude);
+  const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
+  await drive(world, turn);
+  world.down = 1;
+  const followUp = /** @type {Promise<any>} */ (bridge.onRequest("session/prompt", { sessionId, prompt: [{ type: "text", text: "One more thing" }] }));
+  const outcome = await drive(world, followUp, {
+    timers: t.mock.timers,
+    before() {
+      if (world.down > 0 || world.cancelled) return;
+      world.cancelled = true;
+      bridge.onNotification("session/cancel", { sessionId });
+    },
+  });
+  await drain(world);
+  assert.equal(outcome.value?.stopReason, "cancelled", describeOutcome(outcome, world));
+  assert.deepEqual(world.calls.filter((c) => c.method === "message"), []);
 });
 
 test("P5 Stop while the answer waits for Backstage ends the turn and does not send it", async (t) => {

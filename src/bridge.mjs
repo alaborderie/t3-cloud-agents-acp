@@ -33,8 +33,13 @@ const MAX_STREAM_FAILURES = 30;
 
 class Cancelled extends Error {}
 
-/** Backstage or T3 refused the call; any other failure can be an outage, such as a deploy. @param {unknown} error */
-const isRefusal = (error) => error instanceof RpcError || (error instanceof BackstageError && error.status >= 400 && error.status < 500);
+/**
+ * Backstage or T3 refused the call; any other failure can be an outage, such as a deploy. A 409
+ * means another call answered the question first, so the next read of the agent settles it.
+ * @param {unknown} error
+ */
+const isRefusal = (error) =>
+  error instanceof RpcError || (error instanceof BackstageError && error.status >= 400 && error.status < 500 && error.status !== 409);
 
 /** @param {number} ms @param {AbortSignal} signal */
 const sleep = (ms, signal) =>
@@ -106,12 +111,13 @@ export function createBridge({ config, client, acp }) {
   async function readAgent(agentId, signal) {
     for (let failures = 0; ; ) {
       try {
-        return await client.getAgent(agentId);
+        const agent = await client.getAgent(agentId);
+        if (signal.aborted) throw new Cancelled();
+        return agent;
       } catch (error) {
-        if (isRefusal(error) || ++failures > MAX_STREAM_FAILURES) throw error;
+        if (signal.aborted || isRefusal(error) || ++failures > MAX_STREAM_FAILURES) throw error;
       }
       await sleep(RECONNECT_MS, signal);
-      if (signal.aborted) throw new Cancelled();
     }
   }
 

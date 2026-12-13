@@ -54,7 +54,7 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 
 ## When Backstage is down
 
-Backstage can be down for a few seconds during a deploy. The bridge tries again every second after a 5xx response or a network error, up to 30 times in a row, and then fails the turn. A 4xx response fails the turn at once.
+Backstage can be down for a few seconds during a deploy. The bridge tries again every second after a 5xx response or a network error, up to 30 times in a row, and then fails the turn. A 4xx response fails the turn at once, except a `409` from `/reply`: the question was just answered, so the bridge reads the agent again.
 
 - **Retried.** The event stream, the read before a question, the answers, and the read at the start of a follow-up prompt.
 - **Answers are kept.** The user is asked once. A failed `/reply` can still have reached Backstage, so the bridge reads the agent again first. It then sends only the answers whose question is still open in the same run.
