@@ -48,7 +48,7 @@ The budget covers every run of the agent. The bridge compares it with the runnin
 The bridge knows only the costs that the harness reports, so an agent can spend more than its budget:
 
 - OpenCode (`flash`) reports a cost after each step. The cost is 0 under an OpenCode Go subscription.
-- Claude Code (`opus`) reports its cost once, at the end of each run. The budget cannot cut a run short. It blocks the next run.
+- Claude Code (`opus`) reports its cost once, at the end of each run. The budget cannot cut a run short. It blocks the next run. The stop can also arrive before the runner pushes work that the agent left unpushed, and that work is then lost.
 - Codex (`sol`) reports no cost, so a budget never stops it.
 
 The bridge checks the budget only while a turn follows the agent. After a T3 restart, it checks again when T3 resumes the thread.
