@@ -118,6 +118,7 @@ export function createBridge({ config, client, acp }) {
         if (signal.aborted || isRefusal(error) || ++failures > MAX_STREAM_FAILURES) throw error;
       }
       await sleep(RECONNECT_MS, signal);
+      if (signal.aborted) throw new Cancelled();
     }
   }
 
