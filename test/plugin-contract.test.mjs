@@ -134,6 +134,7 @@ function scriptedBridge(options) {
     base: "main",
     defaultModel: "flash",
     models: [{ id: "flash", name: "Cloud flash", tier: "flash" }],
+    maxCostUsd: null,
   };
   const bridge = createBridge({ config, client: options.client, acp: () => /** @type {any} */ (acp) });
   return { bridge, acp, updates, elicitations, stateDir };
@@ -153,6 +154,7 @@ function httpBridge(url) {
     base: "main",
     defaultModel: "flash",
     models: [{ id: "flash", name: "Cloud flash", tier: "flash" }],
+    maxCostUsd: null,
   };
   const acp = {
     /** @param {string} method @param {any} params */

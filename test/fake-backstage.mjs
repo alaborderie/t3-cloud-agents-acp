@@ -6,8 +6,10 @@
 // run after the answer replays the harness's success stream, which ends with a PR URL. A
 // brief that contains "scenario: success" skips the question. A brief that contains
 // "scenario: runner-pr" drops the agent's `gh pr create` call from every stream, as when the
-// runner opens the PR, so only run.finished carries the PR URL. POST /stop cancels the run
-// being replayed. Every request is printed as one JSON line, without the Authorization header.
+// runner opens the PR, so only run.finished carries the PR URL. A brief that contains
+// "scenario: cost <usd>", such as "scenario: cost 1.56", gives every usage event of the agent
+// that cost_usd. POST /stop cancels the run being replayed. Every request is printed as one
+// JSON line, without the Authorization header.
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -34,7 +36,7 @@ const loadStream = (name) =>
 /**
  * @typedef {{ method: string, path: string, body: any }} RecordedRequest
  * @typedef {{ port?: number, paceMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
- * @typedef {{ createDelayMs: number }} FakeControl
+ * @typedef {{ createDelayMs: number, stopErrors: number[] }} FakeControl `stopErrors` are the HTTP errors that answer the next POST /stop requests
  */
 
 /** @param {FakeOptions} [options] */
@@ -42,7 +44,7 @@ export async function startFakeBackstage(options = {}) {
   const paceMs = options.paceMs ?? 300;
   const token = options.token ?? "cat_fake";
   /** @type {FakeControl} */
-  const control = { createDelayMs: 0 };
+  const control = { createDelayMs: 0, stopErrors: [] };
   /** @type {RecordedRequest[]} */
   const requests = [];
   /** @type {Map<string, any>} */
@@ -84,6 +86,7 @@ export async function startFakeBackstage(options = {}) {
       if (!raw) return;
       const event = { ...raw, run_id: run.id };
       for (const key of ["repo", "branch"]) if (key in event) event[key] = agent[key];
+      if (event.type === "usage" && agent.usageCost) event.cost_usd = Number(agent.usageCost);
       if (event.type === "question") questions.set(event.question_id, event);
       publish(agent, event);
       if (event.type === "run.finished") {
@@ -181,6 +184,7 @@ export async function startFakeBackstage(options = {}) {
       prUrl: null,
       parent: body.parent ?? null,
       runnerOpensPr: /scenario:\s*runner-pr/i.test(body.prompt),
+      usageCost: body.prompt.match(/scenario:\s*cost\s+(\d+(?:\.\d+)?)/i)?.[1] ?? null,
       events: [],
       listeners: new Set(),
       closers: new Set(),
@@ -242,6 +246,8 @@ export async function startFakeBackstage(options = {}) {
       return startRun(agent, agent.harness, "message");
     }
     if (req.method === "POST" && action === "stop") {
+      const stopError = control.stopErrors.shift();
+      if (stopError) return send(res, stopError, { error: "stop_failed" });
       send(res, 202);
       const run = agent.activeRun;
       if (run) {

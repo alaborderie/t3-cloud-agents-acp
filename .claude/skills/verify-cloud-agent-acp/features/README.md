@@ -14,6 +14,7 @@ This directory lists the user-facing behaviors of the bridge in T3 Code. Read th
 - Read a child's state from `t3 thread show --json`, from `~/t3-acp-proof/bridge/fake-requests.jsonl`, and from the throwaway database in read-only mode.
 - A brief that contains `scenario: success` skips the question. Any other brief asks `ask-1` first.
 - A brief that contains `scenario: runner-pr` drops `gh pr create` from the streams, so only the bridge can link the PR.
+- A brief that contains `scenario: cost 1.56` gives every `usage` event of the agent that cost in USD. The recorded streams cost 0 or nothing, except `opus`.
 
 ## Proof and skip reporting
 
@@ -24,6 +25,6 @@ This directory lists the user-facing behaviors of the bridge in T3 Code. Read th
 
 - [delegate.md](delegate.md): a delegated cloud agent appears as a child thread with streaming text and tool items.
 - [question.md](question.md): the cloud agent's question wakes the parent, and the answer reaches Backstage.
-- [stop.md](stop.md): Stop ends the child and stops the cloud agent.
+- [stop.md](stop.md): Stop ends the child and stops the cloud agent. A cost over the budget does too.
 - [restart.md](restart.md): a T3 restart resumes the child without repeating items.
 - [top-level.md](top-level.md): a normal thread on the Cloud agent provider creates, asks, follows up, links the PR, and stops with no parent thread.

@@ -224,18 +224,36 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
 /**
+ * The final message's budget line, or null when there is no budget or the cost is not over it.
+ * Amounts compare in millionths of a dollar, since added-up costs carry float noise.
+ * @param {number} costUsd @param {number | null} maxCostUsd @returns {string | null}
+ */
+export function budgetLine(costUsd, maxCostUsd) {
+  if (maxCostUsd === null) return null;
+  const cost = Math.round(costUsd * 1e6);
+  const budget = Math.round(maxCostUsd * 1e6);
+  if (cost <= budget) return null;
+  const show = (/** @type {number} */ micros, /** @type {number} */ digits) => (micros / 1e6).toFixed(digits);
+  let digits = 2;
+  while (digits < 6 && (budget % 10 ** (6 - digits) !== 0 || show(cost, digits) === show(budget, digits))) digits++;
+  return `Budget: stopped at $${show(cost, digits)}, over the $${show(budget, digits)} budget.`;
+}
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
+  if (budget) lines.push(budget);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
 }

@@ -65,7 +65,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
-The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
+The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message. A leading `budget: 2.50` line sets the most this agent may cost in USD.
 
 T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
@@ -88,6 +88,8 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 - **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
 - **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
+- **Budget.** Start the brief with `budget: 2.50` to stop this agent once it has cost more than $2.50, follow-up messages included. Set `maxCostUsd` in `config.json` to give every new agent a budget. The child's last message then has the line `Budget: stopped at $3.12, over the $2.50 budget.`
+- **Budget limits.** The bridge sees a cost only when the harness reports it, so an agent can pass its budget before it stops. Claude (`opus`) reports once, at the end of a run. Codex (`sol`) reports no cost, so a budget never stops it. [docs/reference.md](docs/reference.md#budget) lists all limits.
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
 - **Retry.** Send a message to the child thread after it finishes. The bridge posts it to `POST /agents/:id/messages`, which starts a new run on the same branch.
 - **Restart.** If T3 restarts during a run, it reloads the session. The bridge then resumes the event stream after the last event it showed.
@@ -116,7 +118,7 @@ The fake server prints each request it receives as one JSON line. The proof stor
 node test/fake-backstage.mjs --port 7480 --pace 400
 ```
 
-It accepts the token `cat_fake`. It replays the runner's recorded streams from `test/fixtures/streams`. These are copies of `runner/test/streams` in `alaborderie/backstage-plugin-cloud-agents`. An agent's first run asks one blocking question. The run after the answer ends with a PR URL. A brief that contains `scenario: success` skips the question. A brief that contains `scenario: runner-pr` drops the agent's `gh pr create` call from the streams, as when the runner opens the PR. T3 links a PR on its own when it sees that call, so the proof uses this scenario to check the bridge's link.
+It accepts the token `cat_fake`. It replays the runner's recorded streams from `test/fixtures/streams`. These are copies of `runner/test/streams` in `alaborderie/backstage-plugin-cloud-agents`. An agent's first run asks one blocking question. The run after the answer ends with a PR URL. A brief that contains `scenario: success` skips the question. A brief that contains `scenario: runner-pr` drops the agent's `gh pr create` call from the streams, as when the runner opens the PR. T3 links a PR on its own when it sees that call, so the proof uses this scenario to check the bridge's link. A brief that contains `scenario: cost 1.56` gives every `usage` event of the agent that cost in USD, to drive a budget.
 
 ## Develop
 
@@ -126,4 +128,4 @@ npm test
 npm run typecheck
 ```
 
-The tests feed every recorded stream through the event mapping. They also run the bridge over stdio against the fake server, covering the question and answer, Stop, a restart, a follow-up message, and the PR link through a fake T3 MCP endpoint.
+The tests feed every recorded stream through the event mapping. They also run the bridge over stdio against the fake server, covering the question and answer, Stop, a budget, a restart, a follow-up message, and the PR link through a fake T3 MCP endpoint.

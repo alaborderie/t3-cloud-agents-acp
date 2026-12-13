@@ -18,7 +18,7 @@ for (const disconnect of ["eof", "error"]) {
     /** @type {any[]} */
     const updates = [];
     const bridge = createBridge({
-      config: { backstageUrl: "", token: "", stateDir, repo: "alaborderie/cloud-agent-runner-sandbox", base: "main", defaultModel: "sol", models: [{ id: "sol", name: "Sol", tier: "sol" }] },
+      config: { backstageUrl: "", token: "", stateDir, repo: "alaborderie/cloud-agent-runner-sandbox", base: "main", defaultModel: "sol", models: [{ id: "sol", name: "Sol", tier: "sol" }], maxCostUsd: null },
       client: /** @type {any} */ ({
         createAgent: async () => agent,
         getAgent: async () => {
