@@ -2,8 +2,8 @@
 // @ts-check
 // Proves the bridge on an official T3 release in a throwaway T3 home, against the fake
 // Backstage: a parent thread delegates to the bridge, answers its question, lists the PRs
-// linked to the child, and stops a second cloud agent. Each check prints PASS or FAIL; the
-// exit code is the number of FAILs.
+// linked to the child, stops a second cloud agent, and lets a budget stop a third. Each check
+// prints PASS or FAIL; the exit code is the number of FAILs.
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -235,6 +235,13 @@ async function main() {
     send(parentId, { tool: "task_cancel", args: { taskId: second.taskId } });
     const stop = await waitFor(() => fakeRequests().find((r) => r.method === "POST" && r.path === `/api/cloud-agents/agents/${secondAgent}/stop`), "POST /stop");
     check(Boolean(stop), `Stop (task_cancel) reached POST /agents/${secondAgent}/stop`, stop);
+
+    const third = delegated(send(parentId, { tool: "delegate_task", args: { task: "budget: 0.10\nscenario: success\nWrite hello.", title: "[proof] cloud agent over budget", target: { providerInstanceId: "cloudAgent", model: "opus" } } }));
+    const thirdAgent = await waitFor(() => fakeRequests().filter((r) => r.path.match(/^\/api\/cloud-agents\/agents\/ag_\d+\/events/)).map((r) => r.path.match(/ag_\d+/)?.[0]).find((id) => id !== agentId && id !== secondAgent), "the third agent's stream");
+    const budgetStop = await waitFor(() => fakeRequests().find((r) => r.method === "POST" && r.path === `/api/cloud-agents/agents/${thirdAgent}/stop`), "the budget's POST /stop");
+    check(Boolean(budgetStop), `the budget alone reached POST /agents/${thirdAgent}/stop`, budgetStop);
+    const overBudget = await waitFor(() => parentMessages(third.childThreadId).find((text) => text.includes("Budget: ")), "the Budget line in the child thread");
+    check(overBudget.includes("Budget: stopped at $0.14, over the $0.10 budget."), "the child's final message gives the cost and the budget", overBudget);
 
     log(`\nfake Backstage POSTs:\n${fakeRequests().filter((r) => r.method === "POST").map((r) => `  ${r.path} ${JSON.stringify(r.body).slice(0, 120)}`).join("\n")}`);
     log(`\nparent thread: ${BASE}/${env.environmentId}/${encodeURIComponent(parentId)}  (pair a browser with: ${T3} pair --base-dir ${HOME})`);
