@@ -200,7 +200,7 @@ export function createBridge({ config, client, acp }) {
   /** @param {Session} session @param {ContentBlock[]} blocks @param {AbortSignal} signal @returns {Promise<PromptResult>} */
   async function prompt(session, blocks, signal) {
     const text = userRequest(blocks);
-    if (session.agentId === null) {
+    if (session.cloudAgentId === null) {
       const brief = parseBrief(text);
       const { repo, base } = resolveTarget(brief, config, session.cwd);
       const agent = await client.createAgent({
@@ -212,7 +212,7 @@ export function createBridge({ config, client, acp }) {
         ...modelFields(session.modelId),
         parent: { source: "t3", label: session.id },
       });
-      session.agentId = agent.id;
+      session.cloudAgentId = agent.id;
       store.save(session);
       if (signal.aborted) {
         await client.stop(agent.id);
@@ -221,7 +221,7 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await client.getAgent(session.cloudAgentId);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
@@ -254,10 +254,10 @@ export function createBridge({ config, client, acp }) {
   /** T3's Stop sends session/cancel; it stops the cloud agent, not only the turn. */
   async function cancel(/** @type {Session} */ session) {
     session.turn?.abort();
-    if (session.agentId === null) return;
-    note(session, `Stopping cloud agent ${session.agentId}.\n`);
+    if (session.cloudAgentId === null) return;
+    note(session, `Stopping cloud agent ${session.cloudAgentId}.\n`);
     try {
-      await client.stop(session.agentId);
+      await client.stop(session.cloudAgentId);
     } catch (error) {
       process.stderr.write(`cloud-agent-acp stop failed: ${/** @type {Error} */ (error).message}\n`);
     }
@@ -284,7 +284,7 @@ export function createBridge({ config, client, acp }) {
             id: `cas-${randomUUID()}`,
             cwd: params.cwd ?? process.cwd(),
             modelId: config.defaultModel,
-            agentId: null,
+            cloudAgentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
             turn: null,
