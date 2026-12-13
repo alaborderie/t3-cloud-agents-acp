@@ -259,6 +259,27 @@ test("a follow-up message on a finished agent goes to /messages", async () => {
   await bridge.stop();
 });
 
+test("a message after Stop follows the new run to its own final message", { timeout: 5_000 }, async (t) => {
+  const bridge = startBridge();
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const turn = bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nWrite hello") });
+  await bridge.until(() => bridge.updates.some((u) => u.sessionUpdate === "tool_call"));
+  bridge.notify("session/cancel", { sessionId });
+  assert.deepEqual(await turn, { stopReason: "cancelled" });
+  const agentId = agentIdOf(bridge.updates);
+  await bridge.until(() => requestsFor(agentId).length > 0);
+
+  const seen = bridge.updates.length;
+  assert.deepEqual(await bridge.request("session/prompt", { sessionId, prompt: prompt("Continue please") }), { stopReason: "end_turn" });
+  assert.deepEqual(requestsFor(agentId).map((r) => r.path), [`/api/cloud-agents/agents/${agentId}/stop`, `/api/cloud-agents/agents/${agentId}/messages`]);
+  const turn2 = bridge.updates.slice(seen);
+  // The turn first shows what the stopped run still did before the stop landed.
+  const runs = turn2.filter((u) => u.sessionUpdate === "tool_call").map((u) => u.toolCallId.split(":")[0]);
+  assert.equal(runs.filter((run) => run === runs.at(-1)).length, 7, "every tool call of the new run is shown");
+  assert.deepEqual(messageText(turn2).match(/Cloud agent ag_\d+ \w+\./g), [`Cloud agent ${agentId} succeeded.`]);
+});
+
 test("the brief's repo and model lines win over the folder and the default tier", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();

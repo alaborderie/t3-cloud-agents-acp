@@ -167,7 +167,9 @@ export function createBridge({ config, client, acp }) {
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
-            return finish(session, await client.getAgent(agentId));
+            // After a Stop, the stopped run's last events are still unread when the next message starts a run.
+            const latest = await client.getAgent(agentId);
+            if (latest.status === result.signal.status) return finish(session, latest);
           }
         }
         const latest = await client.getAgent(agentId);

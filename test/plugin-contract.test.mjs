@@ -582,3 +582,38 @@ test("a newer plugin-decided failure's error wins over an earlier run.finished e
   assert.match(final, /Error: Could not create the Job: jobs\.batch is forbidden/);
   assert.match(error.message, /Could not create the Job: jobs\.batch is forbidden/);
 });
+
+test("an unread stopped status does not end the turn when the next run has already finished", async (t) => {
+  let streams = 0;
+  let status = "running";
+  const client = {
+    createAgent: async () => agentView({ status: "running" }),
+    getAgent: async () => agentView({ status }),
+    stop: async () => void (status = "stopped"),
+    message: async () => void (status = "succeeded"),
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after, /** @type {AbortSignal} */ signal) {
+      if (++streams === 1) {
+        yield env(1, "run-1", { type: "assistant.message", text: "First run", parent_call_id: null });
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        throw new Error("aborted");
+      }
+      const rest = [
+        env(2, "run-1", { type: "agent.status", status: "stopped" }),
+        env(3, "run-2", { type: "agent.run_started", runId: "run-2", reason: "message" }),
+        env(4, "run-2", { type: "assistant.message", text: "Second run", parent_call_id: null }),
+        env(5, "run-2", { type: "agent.status", status: "succeeded" }),
+      ];
+      yield* rest.filter((envelope) => envelope.seq > after);
+    },
+  };
+  const { bridge, updates, stateDir } = scriptedBridge({ client });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const first = bridge.onRequest("session/prompt", { sessionId, prompt: prompt("First") });
+  while (!messageText(updates).includes("First run")) await new Promise((resolve) => setImmediate(resolve));
+  bridge.onNotification("session/cancel", { sessionId });
+  assert.deepEqual(await first, { stopReason: "cancelled" });
+
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Second") }), { stopReason: "end_turn" });
+  assert.equal(messageText(updates), "First run\n\nSecond run\n\nCloud agent ag_audit succeeded.\nBranch: cloud-agent/audit\nPR: none");
+});
