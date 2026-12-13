@@ -89,6 +89,7 @@ class World {
     this.visible = 0;
     this.delivered = 0;
     this.connections = 0;
+    this.broken = false;
     this.replied = false;
     this.stopped = false;
     this.cancelled = false;
@@ -204,7 +205,7 @@ class World {
       /**
        * Envelopes after `after` (from `after` itself on a reconnect when the server resumes
        * with overlap), ending when the agent is terminal, as Backstage's SSE stream does.
-       * The first connection breaks after `breakAfter` envelopes.
+       * The stream breaks once, after `breakAfter` envelopes over all connections.
        * @param {string} id @param {number} after @param {AbortSignal} signal @returns {AsyncGenerator<Envelope>}
        */
       async *events(id, after, signal) {
@@ -212,10 +213,10 @@ class World {
         const connection = ++world.connections;
         if (signal.aborted) throw abortError();
         let cursor = connection > 1 && world.resume === "overlap" && after >= 0 ? after - 1 : after;
-        let sent = 0;
         for (;;) {
           if (signal.aborted) throw abortError();
-          if (connection === 1 && sent === world.breakAfter) {
+          if (!world.broken && world.delivered === world.breakAfter) {
+            world.broken = true;
             if (world.breakMode === "eof") return;
             if (world.breakMode === "finish") return void (world.visible = world.log[world.available - 1].seq);
             throw Object.assign(new Error(`Backstage GET /agents/${id}/events returned 503: upstream reset`), { status: 503 });
@@ -236,7 +237,6 @@ class World {
             signal,
           );
           cursor = envelope.seq;
-          sent++;
           yield envelope;
         }
       },
@@ -457,7 +457,7 @@ for (const name of STREAMS) {
           const { turn } = await startTurn(world, stateDir(), BRIEF);
           const outcome = await drive(world, turn, { timers: t.mock.timers });
           assert.ok(outcome.value, `${title}: ${describeOutcome(outcome, world)}`);
-          assert.ok(world.connections >= 2, `${title}: the bridge never reconnected`);
+          assert.ok(world.broken && world.connections >= 2, `${title}: the stream never broke, or the bridge never reconnected`);
           assert.equal(outcome.value.stopReason, expected.result.stopReason, `${title}: stopReason`);
           assertSameUpdates(title, expected.updates, world.updatesOf());
         });
@@ -511,6 +511,7 @@ for (const name of STREAMS) {
       const { turn } = await startTurn(world, stateDir(), BRIEF);
       const outcome = await drive(world, turn, { timers: t.mock.timers });
       assert.ok(outcome.value, `${title}: ${describeOutcome(outcome, world)}`);
+      assert.ok(world.broken, `${title}: the stream never ended early`);
       assert.equal(outcome.value.stopReason, expected.result.stopReason, `${title}: stopReason`);
       assertSameUpdates(title, expected.updates, world.updatesOf());
     });

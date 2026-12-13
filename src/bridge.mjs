@@ -14,6 +14,7 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./config.mjs").Config} Config
  * @typedef {import("./backstage.mjs").BackstageClient} BackstageClient
  * @typedef {import("./backstage.mjs").Agent} Agent
+ * @typedef {import("./backstage.mjs").OpenQuestion} OpenQuestion
  * @typedef {import("./acp.mjs").Connection} Connection
  * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
  * @typedef {import("./mapping.mjs").StreamState} StreamState
@@ -28,7 +29,7 @@ const VERSION = "0.1.0";
 // T3 sends this prompt after a restart cut a turn short; it is not a message for the agent.
 const RESUME_PROMPT = "Continue where you left off.";
 const RECONNECT_MS = 1_000;
-const MAX_STREAM_FAILURES = 30;
+const MAX_FAILURES = 30;
 
 class Cancelled extends Error {}
 
@@ -46,6 +47,25 @@ const unlessAborted = (promise, signal) =>
     signal.addEventListener("abort", () => reject(new Cancelled()), { once: true });
     promise.then(resolve, reject);
   });
+
+/** A 4xx is Backstage's answer. Anything else, such as a 502 or a refused connection, can pass: a deploy restarts Backstage. @param {unknown} error */
+const isRefusal = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
+
+/**
+ * Runs `call`, and runs it again while Backstage is down. Stop ends it at once.
+ * @template T @param {() => Promise<T>} call @param {AbortSignal} signal @returns {Promise<T>}
+ */
+async function retryWhileDown(call, signal) {
+  for (let failures = 0; ; ) {
+    if (signal.aborted) throw new Cancelled();
+    try {
+      return await unlessAborted(call(), signal);
+    } catch (error) {
+      if (error instanceof Cancelled || isRefusal(error) || ++failures > MAX_FAILURES) throw error;
+    }
+    await sleep(RECONNECT_MS, signal);
+  }
+}
 
 /** @param {string} stateDir */
 function sessionStore(stateDir) {
@@ -99,11 +119,29 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
+   * Posts one answer. A failed attempt may still have reached Backstage, and the next run can
+   * reuse the question's id, so a retry posts only while this run's question is still open.
+   * @param {string} agentId @param {OpenQuestion} question @param {string} answer @param {AbortSignal} signal
+   */
+  async function reply(agentId, question, answer, signal) {
+    let retry = false;
+    await retryWhileDown(async () => {
+      if (retry) {
+        const { openQuestions = [] } = await client.getAgent(agentId);
+        if (!openQuestions.some((q) => q.questionId === question.questionId && q.runId === question.runId)) return;
+        if (signal.aborted) throw new Cancelled();
+      }
+      retry = true;
+      await client.reply(agentId, question.questionId, answer);
+    }, signal);
+  }
+
+  /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await retryWhileDown(() => client.getAgent(agentId), signal);
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
@@ -133,7 +171,7 @@ export function createBridge({ config, client, acp }) {
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
+        await reply(agentId, q, String(answer), signal);
       }
     }
     return "answered";
@@ -146,13 +184,16 @@ export function createBridge({ config, client, acp }) {
    */
   async function follow(session, agent, awaitingRun, signal) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
-      if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-      awaitingRun = true;
-    }
+    let asking = agent.status === "needs_input" && !awaitingRun;
     let failures = 0;
     let tailRead = false;
     for (;;) {
+      // Outside the try: the stream is already past the question, so a reconnect would not ask it again.
+      if (asking) {
+        if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+        asking = false;
+        awaitingRun = true;
+      }
       try {
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
           const result = step(session.stream, envelope);
@@ -164,12 +205,13 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
-            if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-            awaitingRun = true;
+            asking = true;
+            break;
           } else if (result.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
           }
         }
+        if (asking) continue;
         const latest = await client.getAgent(agentId);
         if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
           if (tailRead) return finish(session, latest);
@@ -178,8 +220,7 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
-        if (++failures > MAX_STREAM_FAILURES) throw error;
+        if (isRefusal(error) || ++failures > MAX_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
       await sleep(RECONNECT_MS, signal);
@@ -243,10 +284,11 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const { agentId } = session;
+    const agent = await retryWhileDown(() => client.getAgent(agentId), signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      for (const q of agent.openQuestions ?? []) await reply(agent.id, q, text, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
