@@ -30,6 +30,8 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 	}
 	```
 
+	To limit what each cloud agent can cost, add `"maxCostUsd": 2.50`. The bridge stops an agent that goes over that budget in USD. [Budget](docs/reference.md#budget) lists the limits for each model.
+
 	The bridge reads the token from the file and sends it only in the `Authorization` header. It never prints the token.
 
 4. Add the provider in T3. In **Settings → Providers → Add provider**, select **Show more**, then **Local ACP command**. Use these values:
@@ -65,7 +67,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
-The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
+The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message. A leading `budget: 2.50` line sets that agent's cost budget in USD and wins over `maxCostUsd` in the config.
 
 T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
@@ -86,6 +88,7 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 ```
 
 - **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
+- **Budget.** A `budget: 2.50` header line sets the agent's cost budget in USD. It wins over `maxCostUsd` in the config.
 - **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
@@ -94,13 +97,14 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 
 ## Prove it on a throwaway T3
 
-`scripts/t3-proof.mjs` checks the bridge on the official T3 release, against the fake Backstage server in this repository. It never touches `~/.t3`. It needs Node 22.23.5 or later (`node:sqlite` needs 22.13). It does five things:
+`scripts/t3-proof.mjs` checks the bridge on the official T3 release, against the fake Backstage server in this repository. It never touches `~/.t3`. It needs Node 22.23.5 or later (`node:sqlite` needs 22.13). It does six things:
 
 1. It installs T3 0.1.7 into `~/t3-acp-proof` with `https://t3.codes/install.sh`, setting `T3CODE_VERSION`, `T3CODE_HOME`, and `T3CODE_INSTALL_BIN_DIR`.
 2. It registers the bridge as `cloudAgent`, and a scripted parent agent as `scriptedParent`. The scripted parent needs no paid model. It turns each JSON message into one T3 MCP tool call.
 3. It starts the fake Backstage server on port 7480 and `t3 serve` on port 47811.
 4. It delegates to the bridge from a parent thread, then answers the cloud agent's question. When the run ends, it calls `list_thread_pull_requests` for the child thread and checks that T3 lists the PR.
 5. It delegates a second cloud agent and stops it.
+6. It delegates a third cloud agent with a budget, and checks that the bridge stops it when its cost goes over.
 
 Run it from the repository root:
 

@@ -223,19 +223,38 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
  */
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
+const FLOAT_SUM_TOLERANCE_USD = 1e-6;
+
+/** @param {number} costUsd @param {number | null} maxCostUsd */
+export const isOverBudget = (costUsd, maxCostUsd) => maxCostUsd !== null && costUsd > maxCostUsd + FLOAT_SUM_TOLERANCE_USD;
+
+/** @param {number} amount @param {number} maxDecimals */
+const usd = (amount, maxDecimals) =>
+  amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: maxDecimals, useGrouping: false });
+
+/** @param {AgentStatus} status @param {number} costUsd @param {number} maxCostUsd */
+function budgetLine(status, costUsd, maxCostUsd) {
+  const cents = usd(costUsd, 2);
+  const cost = Number(cents) > maxCostUsd ? cents : usd(costUsd, 6);
+  return `Budget: ${status === "stopped" ? "stopped" : "finished"} at $${cost}, over the $${usd(maxCostUsd, 20)} budget.`;
+}
+
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {number} [costUsd]
+ * @param {number | null} [maxCostUsd]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, costUsd = 0, maxCostUsd = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
+  if (maxCostUsd !== null && isOverBudget(costUsd, maxCostUsd)) lines.push(budgetLine(agent.status, costUsd, maxCostUsd));
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
 }
