@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -581,4 +581,64 @@ test("a newer plugin-decided failure's error wins over an earlier run.finished e
   assert.doesNotMatch(final, /the first run was stopped/, "an earlier run's error is not reused");
   assert.match(final, /Error: Could not create the Job: jobs\.batch is forbidden/);
   assert.match(error.message, /Could not create the Job: jobs\.batch is forbidden/);
+});
+
+// ---------------------------------------------------------------------------
+// 5. A Backstage restart around a reply, a message, or a Stop.
+
+test("when the response to a reply is lost, a question of the run it started is asked only once that run needs input", async (t) => {
+  const ask = (/** @type {string} */ runId) => [{ questionId: "ask-1", runId, question: `${runId}?`, options: [] }];
+  let view = { status: "needs_input", openQuestions: ask("run-1") };
+  /** @type {string[]} */
+  const replies = [];
+  const client = {
+    createAgent: async () => agentView(view),
+    getAgent: async () => agentView(view),
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      if (view.status !== "needs_input") throw new BackstageError("POST", "/reply", 409, `Agent ${AGENT} is ${view.status}, not needs_input`);
+      replies.push(answer);
+      if (replies.length > 1) return void (view = { status: "running", openQuestions: [] });
+      // The plugin lists a run's blocking question as open while that run is still active.
+      view = { status: "running", openQuestions: ask("run-2") };
+      throw new BackstageError("POST", "/reply", 502, "Bad Gateway");
+    },
+    events: async function* () {
+      view = { status: "needs_input", openQuestions: ask("run-2") };
+      yield env(1, "run-2", { type: "agent.status", status: "needs_input" });
+      view = { status: "succeeded", openQuestions: [] };
+      yield env(2, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, stateDir } = scriptedBridge({ client, onElicit: (form) => ({ action: "accept", content: { "ask-1": `answer to ${form.message}` } }) });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask twice") }), { stopReason: "end_turn" });
+  assert.deepEqual(elicitations.map((form) => form.message), ["run-1?", "run-2?"]);
+  assert.deepEqual(replies, ["answer to run-1?", "answer to run-2?"], "the first answer is not posted to the second run's question");
+});
+
+test("Stop while a follow-up message waits for Backstage does not send the message", async (t) => {
+  let stopping = false;
+  /** @type {string[]} */
+  const messages = [];
+  const client = {
+    createAgent: async () => agentView({ status: "queued" }),
+    getAgent: async () => {
+      if (stopping) bridge.onNotification("session/cancel", { sessionId });
+      return agentView({ status: "succeeded" });
+    },
+    message: async (/** @type {string} */ id, /** @type {string} */ text) => void messages.push(text),
+    stop: async () => null,
+    events: async function* () {
+      yield env(1, "run-1", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, stateDir } = scriptedBridge({ client });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("First") });
+  stopping = true;
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Second") }), { stopReason: "cancelled" });
+  assert.deepEqual(messages, []);
 });

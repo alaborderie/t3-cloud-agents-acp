@@ -123,7 +123,8 @@ export function createBridge({ config, client, acp }) {
    */
   async function ask(session, agentId, answers, signal) {
     const agent = await client.getAgent(agentId);
-    const questions = agent.openQuestions ?? [];
+    // Backstage also lists a question of a run that is still active, and takes no answer until that run ends.
+    const questions = agent.status === "needs_input" ? agent.openQuestions ?? [] : [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
     const answered = questions.every((q) => answers.has(questionKey(q)));
@@ -298,6 +299,7 @@ export function createBridge({ config, client, acp }) {
       return follow(session, agent, false, signal);
     }
     const agent = await readAgent(session.agentId, signal);
+    if (signal.aborted) throw new Cancelled();
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
       const answers = new Map((agent.openQuestions ?? []).map((q) => [questionKey(q), text]));
