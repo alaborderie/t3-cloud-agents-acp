@@ -259,6 +259,24 @@ test("a follow-up message on a finished agent goes to /messages", async () => {
   await bridge.stop();
 });
 
+test("a follow-up after Stop is followed to its own end, so its budget applies", { timeout: 5_000 }, async (t) => {
+  const bridge = startBridge();
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  await bridge.request("session/set_model", { sessionId, modelId: "opus" });
+  const turn = bridge.request("session/prompt", { sessionId, prompt: prompt("budget: 0.10\nscenario: success\nWrite hello") });
+  await bridge.until(() => bridge.updates.some((u) => u.sessionUpdate === "tool_call"));
+  bridge.notify("session/cancel", { sessionId });
+  assert.deepEqual(await turn, { stopReason: "cancelled" });
+  const agentId = agentIdOf(bridge.updates);
+  await bridge.until(() => requestsFor(agentId).length > 0);
+
+  await bridge.request("session/prompt", { sessionId, prompt: prompt("Try again") });
+  assert.deepEqual(requestsFor(agentId).map((r) => r.path.split("/").at(-1)), ["stop", "messages", "stop"]);
+  // The recorded run ends right after its cost, so either the stop or the run's own end can come first.
+  assert.match(bridge.updates.at(-1).content.text, /^Cloud agent ag_\d+ (stopped|succeeded)\.\n[^]*\nBudget: (stopped|finished) at \$0\.14, over the \$0\.10 budget\.$/);
+});
+
 test("the brief's repo and model lines win over the folder and the default tier", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
