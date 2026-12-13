@@ -6,7 +6,9 @@
 // run after the answer replays the harness's success stream, which ends with a PR URL. A
 // brief that contains "scenario: success" skips the question. A brief that contains
 // "scenario: runner-pr" drops the agent's `gh pr create` call from every stream, as when the
-// runner opens the PR, so only run.finished carries the PR URL. POST /stop cancels the run
+// runner opens the PR, so only run.finished carries the PR URL. A brief that contains
+// "scenario: outage" plays a deploy at the agent's first answer: that POST /reply and the next
+// two requests for the agent get a 502, and its event streams drop. POST /stop cancels the run
 // being replayed. Every request is printed as one JSON line, without the Authorization header.
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -181,6 +183,8 @@ export async function startFakeBackstage(options = {}) {
       prUrl: null,
       parent: body.parent ?? null,
       runnerOpensPr: /scenario:\s*runner-pr/i.test(body.prompt),
+      outageAtReply: /scenario:\s*outage/i.test(body.prompt),
+      failuresLeft: 0,
       events: [],
       listeners: new Set(),
       closers: new Set(),
@@ -224,6 +228,15 @@ export async function startFakeBackstage(options = {}) {
     }
     if (!match || !agent) return send(res, 404, { error: "not_found" });
     const action = match[2];
+    if (agent.outageAtReply && action === "reply") {
+      agent.outageAtReply = false;
+      agent.failuresLeft = 3;
+      for (const close of agent.closers) close();
+    }
+    if (agent.failuresLeft > 0) {
+      agent.failuresLeft--;
+      return send(res, 502, { error: "bad_gateway" });
+    }
     if (req.method === "GET" && !action) return send(res, 200, view(agent));
     if (req.method === "GET" && action === "events") return streamEvents(agent, req, res, url);
     if (req.method === "POST" && action === "reply") {

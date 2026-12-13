@@ -173,6 +173,19 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("an answer that meets a 502 during a Backstage restart is posted again, and the run finishes", { timeout: 15_000 }, async (t) => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: outage\nAsk before deleting README.md") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(bridge.elicitations.length, 1, "T3 asks once");
+  const agentId = agentIdOf(bridge.updates);
+  const reply = [`/api/cloud-agents/agents/${agentId}/reply`, { questionId: "ask-1", answer: "no" }];
+  assert.deepEqual(requestsFor(agentId).map((r) => [r.path, r.body]), [reply, reply], "one 502, then the same answer again");
+  assert.match(messageText(bridge.updates), /PR: .*pull\/3$/);
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();

@@ -52,6 +52,14 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/set_mode` | none. The bridge returns an empty result. |
 | `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
 
+## When Backstage is down
+
+A deploy takes Backstage down for a few seconds. A 5xx, a refused connection, or a dropped one counts as down. A 4xx is Backstage's own answer, so it fails the turn at once.
+
+- **Retried.** The event stream, reading the agent, and `POST /agents/:id/reply`. The bridge tries again every second and fails the turn after 30 failures in a row. If that happens to an answer, the agent still waits for it: send the answer as a message to the thread.
+- **Answers.** A failed `/reply` may still have reached Backstage. Before the bridge posts the answer again, it checks that the question, by `runId` and `questionId`, is still open. A `409` on the second post means that the first one arrived.
+- **Not retried.** `POST /agents`, `POST /agents/:id/messages`, and `POST /agents/:id/stop`. Repeating the first two could start a second run. A failed `/stop` is written to stderr.
+
 ## Backstage events to T3
 
 | Event | ACP update | T3 shows |
