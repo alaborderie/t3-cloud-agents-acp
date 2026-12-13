@@ -14,6 +14,7 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./config.mjs").Config} Config
  * @typedef {import("./backstage.mjs").BackstageClient} BackstageClient
  * @typedef {import("./backstage.mjs").Agent} Agent
+ * @typedef {import("./backstage.mjs").OpenQuestion} OpenQuestion
  * @typedef {import("./acp.mjs").Connection} Connection
  * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
  * @typedef {import("./mapping.mjs").StreamState} StreamState
@@ -27,10 +28,13 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
 const VERSION = "0.1.0";
 // T3 sends this prompt after a restart cut a turn short; it is not a message for the agent.
 const RESUME_PROMPT = "Continue where you left off.";
-const RECONNECT_MS = 1_000;
-const MAX_STREAM_FAILURES = 30;
+const RETRY_MS = 1_000;
+const MAX_FAILURES = 30;
 
 class Cancelled extends Error {}
+
+/** A 4xx stays the same on a retry. Any other error can pass, such as the 502s of a deploy. @param {unknown} error */
+const isRefusal = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
 
 /** @param {number} ms @param {AbortSignal} signal */
 const sleep = (ms, signal) =>
@@ -46,6 +50,22 @@ const unlessAborted = (promise, signal) =>
     signal.addEventListener("abort", () => reject(new Cancelled()), { once: true });
     promise.then(resolve, reject);
   });
+
+/**
+ * Runs `attempt` again, up to MAX_FAILURES times, while Backstage is down.
+ * @template T @param {AbortSignal} signal @param {(retrying: boolean) => Promise<T>} attempt @returns {Promise<T>}
+ */
+async function whileDown(signal, attempt) {
+  for (let failures = 0; ; ) {
+    if (signal.aborted) throw new Cancelled();
+    try {
+      return await attempt(failures > 0);
+    } catch (error) {
+      if (error instanceof Cancelled || isRefusal(error) || ++failures > MAX_FAILURES) throw error;
+    }
+    await sleep(RETRY_MS, signal);
+  }
+}
 
 /** @param {string} stateDir */
 function sessionStore(stateDir) {
@@ -99,11 +119,31 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
+   * Posts one answer. A failed post may have reached Backstage, and question ids are unique only
+   * within a run, so posting again unchecked could answer the next run's question.
+   * @param {string} agentId @param {OpenQuestion} question @param {string} text @param {AbortSignal} signal
+   */
+  const answer = (agentId, question, text, signal) =>
+    whileDown(signal, async (retrying) => {
+      if (retrying) {
+        const { openQuestions = [] } = await client.getAgent(agentId);
+        if (!openQuestions.some((q) => q.runId === question.runId && q.questionId === question.questionId)) return;
+        if (signal.aborted) throw new Cancelled();
+      }
+      try {
+        await client.reply(agentId, question.questionId, text);
+      } catch (error) {
+        // Backstage answers 409 once the question is closed, here by the earlier post.
+        if (!(retrying && error instanceof BackstageError && error.status === 409)) throw error;
+      }
+    });
+
+  /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await whileDown(signal, () => client.getAgent(agentId));
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
@@ -131,10 +171,8 @@ export function createBridge({ config, client, acp }) {
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
     for (const q of questions) {
-      const answer = content[q.questionId];
-      if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
-      }
+      const text = String(content[q.questionId] ?? "");
+      if (text.trim()) await answer(agentId, q, text, signal);
     }
     return "answered";
   }
@@ -146,13 +184,16 @@ export function createBridge({ config, client, acp }) {
    */
   async function follow(session, agent, awaitingRun, signal) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
-      if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-      awaitingRun = true;
-    }
+    let asking = agent.status === "needs_input" && !awaitingRun;
     let failures = 0;
     let tailRead = false;
     for (;;) {
+      // Outside the try below: a failed ask is not a broken stream, and a reconnect would not recover it.
+      if (asking) {
+        if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+        asking = false;
+        awaitingRun = true;
+      }
       try {
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
           const result = step(session.stream, envelope);
@@ -164,12 +205,13 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
-            if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-            awaitingRun = true;
+            asking = true;
+            break;
           } else if (result.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
           }
         }
+        if (asking) continue;
         const latest = await client.getAgent(agentId);
         if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
           if (tailRead) return finish(session, latest);
@@ -178,11 +220,10 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
-        if (++failures > MAX_STREAM_FAILURES) throw error;
+        if (isRefusal(error) || ++failures > MAX_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
-      await sleep(RECONNECT_MS, signal);
+      await sleep(RETRY_MS, signal);
     }
   }
 
@@ -243,10 +284,11 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const { agentId } = session;
+    const agent = await whileDown(signal, () => client.getAgent(agentId));
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      for (const q of agent.openQuestions ?? []) await answer(agent.id, q, text, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
