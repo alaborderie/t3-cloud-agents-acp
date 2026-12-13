@@ -1,6 +1,6 @@
 // @ts-check
 // Model test of the turn lifecycle: runs the real bridge through every interleaving of Stop,
-// of a stream break, and of a T3 restart. The fake Backstage turns each client call (and each
+// of a stream break, of a T3 restart, and of a Backstage restart. The fake Backstage turns each client call (and each
 // envelope of the event stream, and each T3 question) into a numbered step that the test
 // releases one at a time, so every point between two steps is reached exactly once.
 import assert from "node:assert/strict";
@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
+import { BackstageError } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 /**
@@ -92,6 +93,12 @@ class World {
     this.replied = false;
     this.stopped = false;
     this.cancelled = false;
+    /** How many more API calls fail with 502 while Backstage restarts. */
+    this.failing = 0;
+    /** The next failing call still takes effect; only its response is lost. */
+    this.loseResponse = false;
+    /** Counts Backstage's restarts; each one cuts the streams opened before it. */
+    this.restarts = 0;
     /** @type {string | null} */
     this.created = null;
     this.bridgeTag = "A";
@@ -128,6 +135,25 @@ class World {
   /** @param {string} method @param {any[]} args */
   record(method, args) {
     this.calls.push({ method, args, bridge: this.bridgeTag, afterCancel: this.cancelled });
+  }
+
+  /** Backstage restarts: open streams break and the next `calls` API calls get a 502. @param {number} calls @param {boolean} loseResponse */
+  restartBackstage(calls, loseResponse) {
+    this.failing = calls;
+    this.loseResponse = loseResponse;
+    this.restarts++;
+    this.wake();
+  }
+
+  /** An API call's effect, or the proxy's 502 while Backstage restarts. @template T @param {string} method @param {string} path @param {() => T} effect */
+  served(method, path, effect) {
+    return () => {
+      if (this.failing === 0) return effect();
+      this.failing--;
+      if (this.loseResponse) effect();
+      this.loseResponse = false;
+      throw new BackstageError(method, path, 502, "Bad Gateway");
+    };
   }
 
   /**
@@ -175,17 +201,20 @@ class World {
       /** @param {string} id */
       getAgent(id) {
         world.record("getAgent", [id]);
-        return world.gate("getAgent", () => world.agent());
+        return world.gate("getAgent", world.served("GET", `/agents/${id}`, () => world.agent()));
       },
       /** @param {string} id @param {string} questionId @param {string} answer */
       reply(id, questionId, answer) {
         world.record("reply", [id, questionId, answer]);
-        return world.gate("reply", () => {
+        const effect = () => {
+          // The plugin takes one answer per question.
+          if (world.replied) throw new BackstageError("POST", `/agents/${id}/reply`, 409, `Agent ${id} is running, not needs_input`);
           world.replied = true;
           world.available = world.log.length;
           world.wake();
           return null;
-        });
+        };
+        return world.gate("reply", world.served("POST", `/agents/${id}/reply`, effect));
       },
       /** @param {string} id @param {string} text */
       message(id, text) {
@@ -211,10 +240,13 @@ class World {
         world.record("events", [id, after]);
         const connection = ++world.connections;
         if (signal.aborted) throw abortError();
+        if (world.failing > 0) await world.gate(`events#${connection}`, world.served("GET", `/agents/${id}/events`, () => null), signal);
+        const { restarts } = world;
         let cursor = connection > 1 && world.resume === "overlap" && after >= 0 ? after - 1 : after;
         let sent = 0;
         for (;;) {
           if (signal.aborted) throw abortError();
+          if (world.restarts !== restarts) throw new TypeError("terminated");
           if (connection === 1 && sent === world.breakAfter) {
             if (world.breakMode === "eof") return;
             if (world.breakMode === "finish") return void (world.visible = world.log[world.available - 1].seq);
@@ -229,6 +261,7 @@ class World {
           const envelope = await world.gate(
             `events#${connection} seq ${next.seq} ${next.event.type}${next.event.status ? ` ${next.event.status}` : ""}`,
             () => {
+              if (world.restarts !== restarts) throw new TypeError("terminated");
               world.visible = Math.max(world.visible, next.seq);
               world.delivered++;
               return next;
@@ -391,7 +424,7 @@ const baselines = Object.fromEntries(await Promise.all(STREAMS.map(async (name) 
 /** @param {Scenario} sc */
 const envelopeCount = (sc) => sc.firstRun.length + sc.afterReply.length;
 
-const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
+const counts = { P1: 0, P2: 0, P3: 0, P4: 0, P5: 0 };
 
 test("baselines: each turn ends with every tool item once and the final message", () => {
   for (const name of STREAMS) {
@@ -517,7 +550,93 @@ for (const name of STREAMS) {
   }
 }
 
+// P5: Backstage restarts at any point after the agent exists, as in a deploy: the stream breaks
+// and the next calls get a 502. The question is asked once, and its answer reaches Backstage once.
+const outageSteps = p1.steps.map((label, index) => ({ label, k: index + 1 })).filter(({ label }) => label !== "createAgent");
+for (const { label, k } of outageSteps) {
+  for (const calls of [0, 1, 3]) {
+    for (const lose of calls > 0 && label === "reply" ? [false, true] : [false]) {
+      counts.P5++;
+      const title = `P5 Backstage restarts before step ${k} (${label}), and ${calls} calls get a 502${lose ? ", the first after it took effect" : ""}`;
+      test(title, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const world = new World(scenarios["opencode-needs-input"]);
+        const { turn } = await startTurn(world, stateDir(), BRIEF);
+        const outcome = await drive(world, turn, {
+          timers: t.mock.timers,
+          before: (step) => void (step === k && world.restartBackstage(calls, lose)),
+        });
+        assert.ok(outcome.value, `${title}: ${describeOutcome(outcome, world)}`);
+        assert.equal(outcome.value.stopReason, "end_turn", `${title}: stopReason`);
+        assert.equal(world.calls.filter((c) => c.method === "elicitation/create").length, 1, `${title}: the question is asked once`);
+        assert.ok(world.replied, `${title}: the answer reached Backstage`);
+        assertSameUpdates(title, p1.updates, world.updatesOf());
+      });
+    }
+  }
+}
+
+/** The steps of the P1 turn up to the open question, then Backstage restarts. @param {World} world @param {number} calls */
+const downAtReply = (world, calls) => (/** @type {number} */ _step, /** @type {string} */ label) =>
+  void (label === "reply" && world.restarts === 0 && world.restartBackstage(calls, false));
+
+test("P5 Stop while the answer waits for Backstage ends the turn and posts the answer no more", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios["opencode-needs-input"]);
+  const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
+  const down = downAtReply(world, Infinity);
+  const outcome = await drive(world, turn, {
+    timers: t.mock.timers,
+    before(step, label) {
+      down(step, label);
+      if (world.cancelled || world.calls.filter((c) => c.method === "reply").length === 0 || label === "reply") return;
+      world.cancelled = true;
+      bridge.onNotification("session/cancel", { sessionId });
+    },
+  });
+  world.failing = 0;
+  await drain(world);
+  assert.equal(outcome.value?.stopReason, "cancelled", describeOutcome(outcome, world));
+  assert.deepEqual(world.calls.filter((c) => c.method === "reply" && c.afterCancel), []);
+  assert.equal(world.replied, false);
+  assert.ok(world.stopped, "the agent was stopped");
+});
+
+test("P5 a Backstage that stays down fails the turn instead of leaving it in Working, and a later message answers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios["opencode-needs-input"]);
+  const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
+  const outcome = await drive(world, turn, { timers: t.mock.timers, before: downAtReply(world, Infinity) });
+  assert.match(outcome.error?.message ?? describeOutcome(outcome, world), /returned 502/);
+
+  // Backstage comes back a few calls into the next turn.
+  world.restartBackstage(3, false);
+  const retry = /** @type {Promise<any>} */ (bridge.onRequest("session/prompt", { sessionId, prompt: [{ type: "text", text: ANSWER }] }));
+  const second = await drive(world, retry, { timers: t.mock.timers });
+  assert.equal(second.value?.stopReason, "end_turn", describeOutcome(second, world));
+  assert.ok(world.replied);
+  assertSameUpdates("the two turns", p1.updates, world.updatesOf());
+});
+
+test("P5 a T3 restart while Backstage is down still asks the open question", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios["opencode-needs-input"]);
+  const dir = stateDir();
+  const first = await startTurn(world, dir, BRIEF);
+  const cut = await drive(world, first.turn, { before: (_step, label) => (label === "elicitation/create" ? "drop" : undefined) });
+  assert.ok(cut.dropped);
+  first.acp.dead = true;
+  world.pending = [];
+  world.restartBackstage(3, false);
+  const second = world.bridge(dir, "B");
+  await second.bridge.onRequest("session/load", { sessionId: first.sessionId, cwd: dir });
+  const turn = /** @type {Promise<any>} */ (second.bridge.onRequest("session/prompt", { sessionId: first.sessionId, prompt: [{ type: "text", text: RESUME }] }));
+  const outcome = await drive(world, turn, { timers: t.mock.timers });
+  assert.equal(outcome.value?.stopReason, "end_turn", describeOutcome(outcome, world));
+  assertSameUpdates("the two bridges", p1.updates, world.updatesOf());
+});
+
 test("interleavings enumerated", (t) => {
-  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts, P4 ${counts.P4} clean ends during a finish`);
-  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0 && counts.P4 > 0);
+  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts, P4 ${counts.P4} clean ends during a finish, P5 ${counts.P5} Backstage restarts`);
+  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0 && counts.P4 > 0 && counts.P5 > 0);
 });

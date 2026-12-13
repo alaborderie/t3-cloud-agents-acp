@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -525,6 +525,87 @@ test("needs_input with two open questions asks both and posts both answers befor
   );
   assert.equal(openedAfterReplies, 2, "the next run is followed only after both answers, as the plugin waits for a complete set");
   assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+// The plugin keeps answered questions out of openQuestions, and a second answer to one gets a 409.
+test("answers that meet a Backstage restart each reach the plugin once, also when only the response was lost", async (t) => {
+  const questions = ["ask-1", "ask-2"].map((questionId) => ({ questionId, runId: "run-1", question: `${questionId}?`, options: [] }));
+  /** @type {Map<string, string>} */
+  const answers = new Map();
+  let replies = 0;
+  const view = () => {
+    const openQuestions = questions.filter((q) => !answers.has(q.questionId));
+    return agentView({ status: openQuestions.length > 0 ? "needs_input" : "succeeded", openQuestions });
+  };
+  const api = await startApi((req, res, url, body) => {
+    if (req.method === "POST" && url.pathname === `${API}/agents`) return send(res, 201, agentView({ status: "queued" }));
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}`) return send(res, 200, view());
+    if (req.method === "POST" && url.pathname === `${API}/agents/${AGENT}/reply`) {
+      replies += 1;
+      if (replies === 2) return void res.writeHead(502).end("Bad Gateway");
+      if (answers.has(body.questionId)) return send(res, 409, backstageError("ConflictError", `Question ${body.questionId} already has an answer`, 409));
+      answers.set(body.questionId, body.answer);
+      // The first answer is stored, but the connection drops before the response.
+      return replies === 1 ? void res.destroy() : send(res, 202, view());
+    }
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}/events`) {
+      const after = Number(url.searchParams.get("after") ?? 0);
+      res.writeHead(200, SSE_HEADERS);
+      if (after < 1) return void res.write(sse(env(1, "run-1", { type: "agent.status", status: "needs_input" })), () => res.end());
+      if (answers.size === 2) res.write(sse(env(2, "run-2", { type: "agent.status", status: "succeeded" })));
+      return res.end();
+    }
+    send(res, 404, backstageError("NotFoundError", "no route", 404));
+  });
+  t.after(api.close);
+
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client: backstageClient({ backstageUrl: api.url, token: TOKEN }),
+    onElicit: () => ({ action: "accept", content: { "ask-1": "feat", "ask-2": "src/fix.ts" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask during a deploy") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1, "the user answers once");
+  assert.deepEqual([...answers], [["ask-1", "feat"], ["ask-2", "src/fix.ts"]]);
+  assert.deepEqual(api.hits("/reply").map((r) => r.body.questionId), ["ask-1", "ask-2", "ask-2"], "a stored answer is not posted again");
+});
+
+test("a retried answer does not go to the next run's question with the same id", async (t) => {
+  let run = 1;
+  /** @type {string[]} */
+  const replies = [];
+  const client = {
+    createAgent: async () => agentView({ status: "queued" }),
+    getAgent: async () =>
+      run > 2
+        ? agentView({ status: "succeeded" })
+        : agentView({ status: "needs_input", openQuestions: [{ questionId: "ask-1", runId: `run-${run}`, question: `Question of run ${run}?` }] }),
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      replies.push(answer);
+      run += 1;
+      // The first answer is stored and its run asks again, but the proxy answers 502.
+      if (run === 2) throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+    },
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after) {
+      if (after < 1) yield env(1, "run-1", { type: "agent.status", status: "needs_input" });
+      if (after < 2) yield env(2, "run-2", { type: "agent.status", status: "needs_input" });
+      yield env(3, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client,
+    onElicit: (params) => ({ action: "accept", content: { "ask-1": `Answer to: ${params.message}` } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask in two runs") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 2);
+  assert.deepEqual(replies, ["Answer to: Question of run 1?", "Answer to: Question of run 2?"]);
 });
 
 // ---------------------------------------------------------------------------
