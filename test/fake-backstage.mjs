@@ -6,8 +6,9 @@
 // run after the answer replays the harness's success stream, which ends with a PR URL. A
 // brief that contains "scenario: success" skips the question. A brief that contains
 // "scenario: runner-pr" drops the agent's `gh pr create` call from every stream, as when the
-// runner opens the PR, so only run.finished carries the PR URL. POST /stop cancels the run
-// being replayed. Every request is printed as one JSON line, without the Authorization header.
+// runner opens the PR, so only run.finished carries the PR URL. A brief that contains
+// "scenario: cost 0.5" makes every usage event cost $0.50. POST /stop cancels the run being
+// replayed. Every request is printed as one JSON line, without the Authorization header.
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -84,6 +85,7 @@ export async function startFakeBackstage(options = {}) {
       if (!raw) return;
       const event = { ...raw, run_id: run.id };
       for (const key of ["repo", "branch"]) if (key in event) event[key] = agent[key];
+      if (event.type === "usage" && agent.usageCostUsd !== null) event.cost_usd = agent.usageCostUsd;
       if (event.type === "question") questions.set(event.question_id, event);
       publish(agent, event);
       if (event.type === "run.finished") {
@@ -164,6 +166,7 @@ export async function startFakeBackstage(options = {}) {
     if (!harness) return null;
     const id = `ag_${String(nextAgent++).padStart(4, "0")}`;
     const now = new Date().toISOString();
+    const cost = body.prompt.match(/scenario:\s*cost\s+([\d.]+)/i);
     const agent = {
       id,
       title: body.title ?? body.prompt.split("\n")[0].slice(0, 80),
@@ -181,6 +184,7 @@ export async function startFakeBackstage(options = {}) {
       prUrl: null,
       parent: body.parent ?? null,
       runnerOpensPr: /scenario:\s*runner-pr/i.test(body.prompt),
+      usageCostUsd: cost ? Number(cost[1]) : null,
       events: [],
       listeners: new Set(),
       closers: new Set(),

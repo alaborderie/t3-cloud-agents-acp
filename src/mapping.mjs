@@ -223,19 +223,43 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
  */
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
+/** Adding up costs leaves float noise (0.1 + 0.2 > 0.3), which must not count as over the budget. */
+const COST_NOISE_USD = 1e-9;
+
+/** @param {number} costUsd @param {number | null} maxCostUsd null for no budget */
+export const isOverBudget = (costUsd, maxCostUsd) => maxCostUsd !== null && costUsd - maxCostUsd > COST_NOISE_USD;
+
+/** In cents, with up to `decimals` decimals when the amount has them. @param {number} amount @param {number} [decimals] */
+export const usd = (amount, decimals = 10) =>
+  `$${amount.toLocaleString("en-US", { useGrouping: false, minimumFractionDigits: 2, maximumFractionDigits: decimals })}`;
+
+/**
+ * The final message's budget line, or null while the agent is within its budget.
+ * @param {number} costUsd @param {number | null} maxCostUsd
+ */
+export function budgetLine(costUsd, maxCostUsd) {
+  if (maxCostUsd === null || !isOverBudget(costUsd, maxCostUsd)) return null;
+  // $2.504 over a $2.50 budget must not read "$2.50, over the $2.50 budget".
+  let decimals = 2;
+  while (decimals < 10 && Number(costUsd.toFixed(decimals)) <= maxCostUsd) decimals++;
+  return `Budget: stopped at ${usd(costUsd, decimals)}, over the ${usd(maxCostUsd)} budget.`;
+}
+
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget] the line from `budgetLine`
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
+  if (budget) lines.push(budget);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
 }

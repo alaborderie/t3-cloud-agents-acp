@@ -6,6 +6,7 @@ Stop in T3 ends the child's turn as cancelled and stops the cloud agent in Backs
 
 - `stop-running` stops an agent during a run.
 - `stop-question` stops an agent while its question is open.
+- `stop-budget` stops an agent whose running cost goes over its budget, with no Stop from the user.
 
 ## How to get to it (user POV)
 
@@ -19,6 +20,7 @@ Stop in T3 ends the child's turn as cancelled and stops the cloud agent in Backs
 - **Stop at a question.** On a kept instance, delegate or start a run with a brief that asks (no `scenario: success`), then cancel while the question is open. `fake-requests.jsonl` gets `POST /agents/<id>/stop`. [top-level.md](top-level.md) step 6 shows the exact commands. `npm test` also covers this case in `Stop while the question is open also stops the agent`.
 - **Stop before the agent exists.** Stop that arrives before `POST /agents` returns stops the agent as soon as it is created. The fake answers `POST /agents` at once, so this cannot be shown live. `npm test` covers it in `Stop before Backstage answers POST /agents stops the agent it creates`. Report it as covered by `npm test` only.
 - **Stop a top-level thread.** [top-level.md](top-level.md) step 5 sends `t3_thread_interrupt`. The thread ends `interrupted` and the stop request follows.
+- **Stop over the budget.** On a kept instance, delegate with the task `budget: 2.50\nscenario: success, scenario: cost 0.52\nWrite hello.` `fake-requests.jsonl` gets one `POST /agents/<id>/stop`, and its `POST /agents` prompt has no `budget:` line. The child ends `cancelled`, and its last message and the parent's result have the line `Budget: stopped at $2.60, over the $2.50 budget.` A message to the child then adds no `POST /agents/<id>/messages`. `test/budget.test.mjs` covers the other cases.
 
 ## Gotchas
 
