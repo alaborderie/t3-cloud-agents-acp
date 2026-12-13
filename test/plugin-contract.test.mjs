@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -525,6 +525,51 @@ test("needs_input with two open questions asks both and posts both answers befor
   );
   assert.equal(openedAfterReplies, 2, "the next run is followed only after both answers, as the plugin waits for a complete set");
   assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("an answer typed into the thread while Backstage restarts is sent once it is back, and never to a later run's question", async (t) => {
+  // agents.ts `reply` commits the answer before the response is written, so a 502 can hide an
+  // accepted answer. Question ids are only unique within a run: run-2 also asks "ask-1".
+  const question = (/** @type {string} */ runId) => ({ questionId: "ask-1", runId, question: `Question of ${runId}?`, options: [] });
+  /** @type {any} */
+  let agent = agentView({ status: "needs_input", openQuestions: [question("run-1")] });
+  const badGateway = (/** @type {string} */ method) => new BackstageError(method, `/agents/${AGENT}`, 502, "Bad Gateway");
+  let readsDown = 0;
+  /** @type {string[]} */
+  const replies = [];
+  const client = {
+    createAgent: async () => agent,
+    getAgent: async () => {
+      if (readsDown > 0 && readsDown--) throw badGateway("GET");
+      return agent;
+    },
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      replies.push(`${agent.openQuestions[0].runId} ${answer}`);
+      if (replies.length === 1) {
+        agent = agentView({ status: "needs_input", openQuestions: [question("run-2")] });
+        throw badGateway("POST");
+      }
+      agent = agentView({ status: "succeeded" });
+    },
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after) {
+      if (after < 1) yield env(1, "run-2", { type: "agent.status", status: "needs_input" });
+      yield env(2, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  let asked = 0;
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => (++asked === 1 ? { action: "cancel" } : { action: "accept", content: { "ask-1": "second" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask me") });
+
+  readsDown = 1;
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("first") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(replies, ["run-1 first", "run-2 second"]);
+  assert.deepEqual(elicitations.map((e) => e.message), ["Question of run-1?", "Question of run-2?"]);
 });
 
 // ---------------------------------------------------------------------------

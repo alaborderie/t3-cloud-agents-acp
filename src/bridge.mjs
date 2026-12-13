@@ -21,6 +21,7 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
  * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
  * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
+ * @typedef {{ questionId: string, runId: string, text: string }} Answer
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
 
@@ -31,6 +32,9 @@ const RECONNECT_MS = 1_000;
 const MAX_STREAM_FAILURES = 30;
 
 class Cancelled extends Error {}
+
+/** Backstage or T3 refused the call; any other failure can be an outage, such as a deploy. @param {unknown} error */
+const isRefusal = (error) => error instanceof RpcError || (error instanceof BackstageError && error.status >= 400 && error.status < 500);
 
 /** @param {number} ms @param {AbortSignal} signal */
 const sleep = (ms, signal) =>
@@ -98,14 +102,27 @@ export function createBridge({ config, client, acp }) {
     return { harness: choice.harness, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) };
   }
 
+  /** Reads the agent, waiting out an outage. @param {string} agentId @param {AbortSignal} signal @returns {Promise<Agent>} */
+  async function readAgent(agentId, signal) {
+    for (let failures = 0; ; ) {
+      try {
+        return await client.getAgent(agentId);
+      } catch (error) {
+        if (isRefusal(error) || ++failures > MAX_STREAM_FAILURES) throw error;
+      }
+      await sleep(RECONNECT_MS, signal);
+      if (signal.aborted) throw new Cancelled();
+    }
+  }
+
   /**
-   * Shows the open questions as one T3 question and posts each answer.
-   * @returns {Promise<"answered" | "dismissed">}
+   * Shows the open questions as one T3 question.
+   * @returns {Promise<Answer[] | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
     const agent = await client.getAgent(agentId);
-    const questions = agent.openQuestions ?? [];
-    if (questions.length === 0) return "answered";
+    const questions = agent.status === "needs_input" ? agent.openQuestions ?? [] : [];
+    if (questions.length === 0) return [];
     if (signal.aborted) throw new Cancelled();
     const properties = Object.fromEntries(
       questions.map((q, index) => [
@@ -130,30 +147,54 @@ export function createBridge({ config, client, acp }) {
     if (!isRecord(response) || response.action !== "accept") return "dismissed";
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
-    for (const q of questions) {
-      const answer = content[q.questionId];
-      if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
-      }
+    return questions
+      .map((q) => ({ questionId: q.questionId, runId: q.runId, text: String(content[q.questionId] ?? "") }))
+      .filter((answer) => answer.text.trim());
+  }
+
+  /**
+   * Posts the answers whose question is still open. A failed reply can have reached Backstage,
+   * so a retry reads the agent again first. A later run can reuse a question id.
+   * @param {string} agentId @param {Answer[]} answers @param {AbortSignal} signal
+   */
+  async function sendAnswers(agentId, answers, signal) {
+    const { status, openQuestions = [] } = await client.getAgent(agentId);
+    if (status !== "needs_input") return;
+    for (const { questionId, runId, text } of answers) {
+      if (signal.aborted) throw new Cancelled();
+      if (openQuestions.some((q) => q.questionId === questionId && q.runId === runId)) await client.reply(agentId, questionId, text);
     }
-    return "answered";
   }
 
   /**
    * Shows the agent's events until it reaches a terminal status.
    * @param {Session} session @param {Agent} agent @param {boolean} awaitingRun a message or answer was just sent, so the agent's current terminal status is stale
-   * @param {AbortSignal} signal @returns {Promise<PromptResult>}
+   * @param {AbortSignal} signal @param {Answer[] | null} [answers] answers to the open questions that Backstage does not have yet
+   * @returns {Promise<PromptResult>}
    */
-  async function follow(session, agent, awaitingRun, signal) {
+  async function follow(session, agent, awaitingRun, signal, answers = null) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
-      if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-      awaitingRun = true;
-    }
     let failures = 0;
     let tailRead = false;
+    // The stream sends needs_input only once, so this stays set until Backstage has the answers.
+    let needsInput = agent.status === "needs_input" && !awaitingRun;
+    /** Asks unless the answers are known, then sends them. @returns {Promise<boolean>} false when the user dismissed the question */
+    const settleInput = async () => {
+      if (answers === null) {
+        const asked = await ask(session, agentId, signal);
+        if (asked === "dismissed") return false;
+        answers = asked;
+      }
+      await sendAnswers(agentId, answers, signal);
+      answers = null;
+      needsInput = false;
+      awaitingRun = true;
+      failures = 0;
+      return true;
+    };
     for (;;) {
       try {
+        if (needsInput && !(await settleInput())) return waiting(session, agentId);
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
           const result = step(session.stream, envelope);
           if (result.state === session.stream) continue;
@@ -164,8 +205,8 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
-            if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-            awaitingRun = true;
+            needsInput = true;
+            if (!(await settleInput())) return waiting(session, agentId);
           } else if (result.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
           }
@@ -178,7 +219,7 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+        if (isRefusal(error)) throw error;
         if (++failures > MAX_STREAM_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
@@ -243,11 +284,11 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await readAgent(session.agentId, signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
-      return follow(session, agent, true, signal);
+      const answers = (agent.openQuestions ?? []).map(({ questionId, runId }) => ({ questionId, runId, text }));
+      return follow(session, agent, false, signal, answers);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
       await client.message(agent.id, text);
