@@ -353,3 +353,34 @@ test("a top-level prompt answers a dismissed question and continues after ACP re
   ]);
   assert.match(messageText(second.updates), new RegExp(`Cloud agent ${agentId} succeeded`));
 });
+
+test("a session file keeps its agentId key, so a session from another bridge version still reaches its cloud agent", async (t) => {
+  const first = startBridge();
+  t.after(first.stop);
+  const sessionId = await first.open();
+  await first.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nStore me") });
+  const agentId = agentIdOf(first.updates);
+  const fileOf = (/** @type {string} */ id) => path.join(tmp, "state", "sessions", `${id}.json`);
+  const stored = {
+    cwd: project,
+    modelId: "flash",
+    agentId,
+    stream: {
+      lastSeq: 32,
+      lastRun: { status: "succeeded", branch: agentId.replace("ag_", "cloud-agent/"), pr_url: PR_URL, error: null },
+      statusError: null,
+      costUsd: 0,
+    },
+    linkedPrUrl: null,
+  };
+  assert.deepEqual(JSON.parse(fs.readFileSync(fileOf(sessionId), "utf8")), stored);
+
+  fs.writeFileSync(fileOf("cas-from-disk"), JSON.stringify(stored));
+  const second = startBridge();
+  t.after(second.stop);
+  await second.request("initialize", { protocolVersion: 1 });
+  await second.request("session/load", { sessionId: "cas-from-disk", cwd: project });
+  await second.request("session/prompt", { sessionId: "cas-from-disk", prompt: prompt("Also add a newline") });
+  assert.deepEqual(requestsFor(agentId).map((r) => [r.path, r.body]), [[`/api/cloud-agents/agents/${agentId}/messages`, { text: "Also add a newline" }]]);
+  assert.equal(JSON.parse(fs.readFileSync(fileOf("cas-from-disk"), "utf8")).agentId, agentId);
+});
