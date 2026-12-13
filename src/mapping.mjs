@@ -224,12 +224,34 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
 /**
+ * A sum of costs such as 0.1 + 0.2 can exceed the same budget by a float error, which is not over.
+ * @param {number} costUsd @param {number | null} budgetUsd @returns {budgetUsd is number}
+ */
+export const isOverBudget = (costUsd, budgetUsd) => budgetUsd !== null && costUsd - budgetUsd > 1e-9;
+
+/**
+ * The final message's line for an agent that went over its budget, else null. An agent can end
+ * its run before the stop reaches it; the line then does not say that it was stopped.
+ * @param {AgentStatus} status @param {number} costUsd @param {number | null} budgetUsd
+ * @returns {string | null}
+ */
+export function budgetLine(status, costUsd, budgetUsd) {
+  if (!isOverBudget(costUsd, budgetUsd)) return null;
+  // Cents, or more digits when cents would show a cost that is not over the budget.
+  let digits = 2;
+  while (digits < 10 && Number(costUsd.toFixed(digits)) <= budgetUsd) digits++;
+  const budget = Number(budgetUsd.toFixed(2)) === budgetUsd ? budgetUsd.toFixed(2) : String(budgetUsd);
+  return `Budget: ${status === "stopped" ? "stopped at" : "spent"} $${costUsd.toFixed(digits)}, over the $${budget} budget.`;
+}
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget] the `budgetLine`
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +259,6 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget) lines.push(budget);
   return message(lines.join("\n"));
 }
