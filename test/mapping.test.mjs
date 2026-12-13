@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { test } from "node:test";
 
-import { finalSummary, initialStreamState, step } from "../src/mapping.mjs";
+import { initialStreamState, step } from "../src/mapping.mjs";
+import { finalSummary } from "../src/summary.mjs";
 
 const STREAMS = ["claude", "codex", "opencode", "opencode-needs-input", "opencode-cancelled"];
 
