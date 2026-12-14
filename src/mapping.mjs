@@ -223,19 +223,41 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
  */
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
+/** Compares whole micro-dollars, so a sum such as 0.1 + 0.2 is not over a 0.3 budget. @param {number} usd */
+const microUsd = (usd) => Math.round(usd * 1e6);
+
+/** @param {number} costUsd @param {number | null} budgetUsd */
+export const overBudget = (costUsd, budgetUsd) => budgetUsd !== null && microUsd(costUsd) > microUsd(budgetUsd);
+
+/**
+ * The final message's line for an agent over its budget. It shows cents, or as many more digits
+ * as it takes for the cost to read as more than the budget.
+ * @param {AgentStatus} status @param {number} costUsd @param {number} budgetUsd
+ */
+function budgetLine(status, costUsd, budgetUsd) {
+  let digits = 2;
+  while (digits < 6 && (Number(budgetUsd.toFixed(digits)) !== budgetUsd || Number(costUsd.toFixed(digits)) <= budgetUsd)) digits++;
+  // A run can end on its own before the stop reaches it.
+  const ended = status === "stopped" ? "stopped" : "finished";
+  return `Budget: ${ended} at $${costUsd.toFixed(digits)}, over the $${budgetUsd.toFixed(digits)} budget.`;
+}
+
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {number} [costUsd]
+ * @param {number | null} [budgetUsd]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, costUsd = 0, budgetUsd = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
+  if (budgetUsd !== null && overBudget(costUsd, budgetUsd)) lines.push(budgetLine(agent.status, costUsd, budgetUsd));
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
 }

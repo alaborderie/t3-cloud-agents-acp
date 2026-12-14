@@ -30,6 +30,8 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 	}
 	```
 
+	To stop agents that cost too much, add `"maxCostUsd": 5`. See [Budget](#budget).
+
 	The bridge reads the token from the file and sends it only in the `Authorization` header. It never prints the token.
 
 4. Add the provider in T3. In **Settings → Providers → Add provider**, select **Show more**, then **Local ACP command**. Use these values:
@@ -65,7 +67,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
-The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
+The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message, and a `budget:` line sets the agent's [budget](#budget).
 
 T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
@@ -91,6 +93,22 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
 - **Retry.** Send a message to the child thread after it finishes. The bridge posts it to `POST /agents/:id/messages`, which starts a new run on the same branch.
 - **Restart.** If T3 restarts during a run, it reloads the session. The bridge then resumes the event stream after the last event it showed.
+
+## Budget
+
+`maxCostUsd` in the config file sets a budget in USD for every new agent. There is no budget by default. A header line such as `budget: 2.50` in the brief sets the budget of that one agent and wins over the config.
+
+The budget covers the agent's whole life, including follow-up messages. When the cost goes over it, the bridge stops the cloud agent, and the final message has the line `Budget: stopped at $3.12, over the $2.50 budget.` The bridge sends that agent no more messages or answers. Start a new thread to continue.
+
+The budget depends on the cost the harness reports, so it is not a hard limit:
+
+| Harness | Default model | Cost it reports | Effect of the budget |
+| --- | --- | --- | --- |
+| Claude Code | `opus` | once, at the end of each run | A run cannot be stopped midway. The budget mainly blocks the next run. |
+| Codex | `sol` | none | None. |
+| OpenCode | `flash` | after each step, but 0 under an OpenCode Go subscription | Stops a run midway when the steps have a cost. |
+
+Stopping a run discards the work it has not pushed.
 
 ## Prove it on a throwaway T3
 
@@ -126,4 +144,4 @@ npm test
 npm run typecheck
 ```
 
-The tests feed every recorded stream through the event mapping. They also run the bridge over stdio against the fake server, covering the question and answer, Stop, a restart, a follow-up message, and the PR link through a fake T3 MCP endpoint.
+The tests feed every recorded stream through the event mapping. They also run the bridge over stdio against the fake server, covering the question and answer, Stop, the budget, a restart, a follow-up message, and the PR link through a fake T3 MCP endpoint.
