@@ -353,3 +353,22 @@ test("a top-level prompt answers a dismissed question and continues after ACP re
   ]);
   assert.match(messageText(second.updates), new RegExp(`Cloud agent ${agentId} succeeded`));
 });
+
+test("a session file from an earlier version still reaches its cloud agent and keeps its format", async (t) => {
+  const bridge = startBridge();
+  t.after(bridge.stop);
+  await bridge.request("session/prompt", { sessionId: await bridge.open(), prompt: prompt("scenario: success\nWrite hello") });
+  const agentId = agentIdOf(bridge.updates);
+
+  const sessionId = "cas-earlier-version";
+  const file = path.join(tmp, "state", "sessions", `${sessionId}.json`);
+  const stream = { lastSeq: 1_000, lastRun: null, statusError: null, costUsd: 0 };
+  fs.writeFileSync(file, JSON.stringify({ cwd: project, modelId: "flash", agentId, stream, linkedPrUrl: PR_URL }));
+  await bridge.request("session/load", { sessionId, cwd: project });
+  await bridge.request("session/set_model", { sessionId, modelId: "opus" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { cwd: project, modelId: "opus", agentId, stream, linkedPrUrl: PR_URL });
+
+  bridge.notify("session/cancel", { sessionId });
+  await bridge.until(() => requestsFor(agentId).length > 0);
+  assert.deepEqual(requestsFor(agentId).map((r) => r.path), [`/api/cloud-agents/agents/${agentId}/stop`]);
+});
