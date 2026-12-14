@@ -98,12 +98,6 @@ export function createBridge({ config, client, acp }) {
     return { harness: choice.harness, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) };
   }
 
-  /** Forgets the last run's status, since the run just started can end in the same one while T3 is down. @param {Session} session */
-  function expectNewRun(session) {
-    session.stream = { ...session.stream, lastStatus: null };
-    store.save(session);
-  }
-
   /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
@@ -136,16 +130,12 @@ export function createBridge({ config, client, acp }) {
     if (!isRecord(response) || response.action !== "accept") return "dismissed";
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
-    let answered = 0;
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
         await client.reply(agentId, q.questionId, String(answer));
-        answered++;
       }
     }
-    // Backstage starts the next run only once every question has an answer.
-    if (answered === questions.length) expectNewRun(session);
     return "answered";
   }
 
@@ -214,7 +204,10 @@ export function createBridge({ config, client, acp }) {
    * Whether an agent with a budget reached its current status while no bridge followed it, so the stored cost may be too low.
    * @param {Session} session @param {Agent} agent
    */
-  const isBehind = (session, agent) => session.budgetUsd !== null && session.stream.lastStatus !== agent.status;
+  const isBehind = (session, agent) => {
+    const seen = session.stream.lastStatus;
+    return session.budgetUsd !== null && (seen?.status !== agent.status || seen.runId !== agent.runs?.at(-1)?.id);
+  };
 
   /**
    * Shows the events a finished or asking agent produced while no bridge followed it.
@@ -228,7 +221,7 @@ export function createBridge({ config, client, acp }) {
       store.save(session);
       for (const update of result.updates) show(session, update);
       // Backstage ends the stream of a finished agent, but keeps it open while the agent needs input.
-      if (agent.status === "needs_input" && result.signal?.type === "needs_input") return;
+      if (agent.status === "needs_input" && !isBehind(session, agent)) return;
     }
     if (isBehind(session, agent)) throw new Error(`Backstage closed the event stream of cloud agent ${agent.id} early, so its cost is not known and the message was not sent. Send it again.`);
   }
@@ -306,12 +299,10 @@ export function createBridge({ config, client, acp }) {
     }
     if (agent.status === "needs_input") {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
-      expectNewRun(session);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
       await client.message(agent.id, text);
-      expectNewRun(session);
       return follow(session, agent, true, signal);
     }
     note(session, `Cloud agent ${agent.id} is ${agent.status}; Backstage takes a message only between runs, so this one was not sent.\n`);

@@ -33,16 +33,18 @@ function fakeClient(runs, options = {}) {
   /** @type {any[]} */
   let queue = [];
   let current = "queued";
+  let started = 0;
   /** @param {any} event */
   const publish = (event) => {
-    log.push({ seq: log.length + 1, runId: "run", event });
+    log.push({ seq: log.length + 1, runId: `run-${started}`, event });
     if (event.type === "agent.status") current = event.status;
   };
   const startRun = () => {
+    started++;
     queue = [status("running"), ...(runs.shift() ?? [])];
     current = "running";
   };
-  const view = () => ({ id: AGENT, status: current, openQuestions: current === "needs_input" ? [{ questionId: "ask-1", runId: "run", question: "Go on?" }] : [] });
+  const view = () => ({ id: AGENT, status: current, runs: Array.from({ length: started }, (_, index) => ({ id: `run-${index + 1}` })), openQuestions: current === "needs_input" ? [{ questionId: "ask-1", runId: `run-${started}`, question: "Go on?" }] : [] });
   const client = {
     createAgent: async (/** @type {any} */ body) => (posts.push(`create ${body.prompt}`), startRun(), view()),
     getAgent: async () => view(),
@@ -171,27 +173,33 @@ test("a stop that Backstage fails is sent again, also by the bridge that resumes
 
 for (const end of ["succeeded", "needs_input"]) {
   for (const text of [RESUME, "Go on"]) {
-    test(`a run that goes over the budget and ends ${end} while T3 is down gets no new run from "${text}"`, async (t) => {
-      const { client, posts } = fakeClient([[usage(3), status(end)], [status("succeeded")]]);
+    test(`a second run that goes over the budget and ends ${end} like the first while T3 is down gets no new run from "${text}"`, async (t) => {
+      const { client, posts } = fakeClient([[usage(0.4), status(end)], [usage(3), status(end)], [status("succeeded")]]);
       const t3 = setup(t, client, 1);
       const session = await t3.open();
-      // T3 goes down before the bridge shows any event; the agent runs on.
+      // T3 goes down before the bridge shows any event of the second run; the agent runs on.
       const events = client.events;
       let followed = false;
-      client.events = async function* () {
-        followed = true;
-        await new Promise(() => {});
+      client.events = async function* (id, after) {
+        for await (const envelope of events(id, after)) {
+          if (envelope.runId === "run-2") {
+            followed = true;
+            await new Promise(() => {});
+          }
+          yield envelope;
+        }
       };
-      void t3.send(session, "Do it");
+      const first = t3.send(session, "Do it");
+      if (end === "succeeded") void first.then(() => t3.send(session, "More"));
       while (!followed) await new Promise((resolve) => setImmediate(resolve));
       client.events = events;
-      for await (const envelope of client.events(AGENT, -1)) if (envelope.event.status === end) break;
+      for await (const envelope of client.events(AGENT, -1)) if (envelope.runId === "run-2" && envelope.event.status === end) break;
 
       await t3.restart(session, null);
       await t3.send(session, text);
-      assert.deepEqual(posts.filter((post) => post !== "stop"), ["create Do it"]);
-      assert.equal(t3.questions.length, 0);
-      assert.match(t3.messages.at(-1) ?? "", /Budget: (stopped|finished) at \$3\.00, over the \$1\.00 budget\./);
+      assert.deepEqual(posts.filter((post) => post !== "stop"), ["create Do it", end === "succeeded" ? "message More" : "reply"]);
+      assert.equal(t3.questions.length, end === "succeeded" ? 0 : 1, "the second run's question is not asked");
+      assert.match(t3.messages.at(-1) ?? "", /Budget: (stopped|finished) at \$3\.40, over the \$1\.00 budget\./);
     });
   }
 }
