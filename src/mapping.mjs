@@ -36,7 +36,7 @@
  * @typedef {AgentMessageChunk | AgentThoughtChunk | ToolCallUpdate | ToolCallUpdateUpdate | UsageUpdate} SessionUpdate
  *
  * @typedef {{ status: RunStatus, branch: string, pr_url: string | null, error: string | null }} RunFinished
- * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number }} StreamState
+ * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number, agentStatus: AgentStatus | null, agentStatusRunId: string | null }} StreamState
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
  */
@@ -76,7 +76,7 @@ const TOOL_KINDS = {
 
 /** @returns {StreamState} */
 export function initialStreamState(lastSeq = -1) {
-  return { lastSeq, lastRun: null, statusError: null, costUsd: 0 };
+  return { lastSeq, lastRun: null, statusError: null, costUsd: 0, agentStatus: null, agentStatusRunId: null };
 }
 
 /** @param {string} text @returns {AgentMessageChunk} */
@@ -198,6 +198,8 @@ export function step(state, envelope) {
     case "agent.status":
       // The plugin decides some failures itself (the Job could not start, or the pod
       // vanished) and sends them only here, without a run.finished.
+      next.agentStatus = event.status;
+      next.agentStatusRunId = runId;
       next.statusError = event.status === "failed" ? event.error ?? null : null;
       if (event.status === "needs_input") signal = { type: "needs_input" };
       else if (TERMINAL_STATUSES.has(event.status)) signal = { type: "terminal", status: event.status };
@@ -228,8 +230,9 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {{ budgetUsd: number, costUsd: number, stopped: boolean } | null} [budgetStop]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budgetStop = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +240,17 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budgetStop) {
+    let digits = 2;
+    let cost = budgetStop.costUsd.toFixed(digits);
+    let budget = budgetStop.budgetUsd.toFixed(digits);
+    while (cost === budget && digits < 12) {
+      digits++;
+      cost = budgetStop.costUsd.toFixed(digits);
+      budget = budgetStop.budgetUsd.toFixed(digits);
+    }
+    const detail = budgetStop.stopped ? `stopped at $${cost}` : `spent $${cost}`;
+    lines.push(`Budget: ${detail}, over the $${budget} budget.`);
+  }
   return message(lines.join("\n"));
 }

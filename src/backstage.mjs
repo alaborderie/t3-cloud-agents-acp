@@ -4,7 +4,7 @@
 /**
  * @typedef {import("./mapping.mjs").AgentEnvelope} AgentEnvelope
  * @typedef {{ questionId: string, runId: string, question: string, options?: string[] }} OpenQuestion
- * @typedef {{ id: string, status: import("./mapping.mjs").AgentStatus, branch?: string, prUrl?: string | null, openQuestions?: OpenQuestion[] }} Agent
+ * @typedef {{ id: string, status: import("./mapping.mjs").AgentStatus, branch?: string, prUrl?: string | null, openQuestions?: OpenQuestion[], runs?: { id: string }[] }} Agent
  * @typedef {{ repo: string, base: string, branch?: string, prompt: string, title?: string, tier?: string, harness?: string, model?: string, effort?: string, parent?: { source: "t3", threadId?: string, label?: string } }} CreateAgentRequest
  */
 
