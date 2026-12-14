@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -103,7 +103,7 @@ const prompt = (text) => [{ type: "text", text: `<user_request>\n${text}\n</user
 
 /**
  * A bridge with a scripted ACP client, for tests that need no HTTP.
- * @param {{ client: any, onElicit?: (params: any) => any }} options
+ * @param {{ client: any, onElicit?: (params: any) => any, stateDir?: string }} options
  */
 function scriptedBridge(options) {
   /** @type {any[]} */
@@ -124,7 +124,7 @@ function scriptedBridge(options) {
       return Promise.resolve(options.onElicit?.(params));
     },
   };
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-audit-"));
+  const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "acp-audit-"));
   /** @type {any} */
   const config = {
     backstageUrl: "http://127.0.0.1:1",
@@ -581,4 +581,176 @@ test("a newer plugin-decided failure's error wins over an earlier run.finished e
   assert.doesNotMatch(final, /the first run was stopped/, "an earlier run's error is not reused");
   assert.match(final, /Error: Could not create the Job: jobs\.batch is forbidden/);
   assert.match(error.message, /Could not create the Job: jobs\.batch is forbidden/);
+});
+
+// ---------------------------------------------------------------------------
+// 4. A Backstage restart while a question or its answer is in flight.
+
+test("a 502 from POST /reply is retried without asking again, and the run finishes", async (t) => {
+  const questions = [{ questionId: "ask-1", runId: "run-1", question: "Keep it?", options: ["yes", "no"] }];
+  let status = "needs_input";
+  let replyCalls = 0;
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: questions }),
+    getAgent: async () => agentView({ status, openQuestions: status === "needs_input" ? questions : [] }),
+    reply: async () => {
+      replyCalls += 1;
+      if (replyCalls === 1) throw new BackstageError("POST", `${API}/agents/${AGENT}/reply`, 502, "bad gateway");
+      status = "running";
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+      yield env(2, "run-2", { type: "assistant.message", text: "Answer applied.", parent_call_id: null });
+      status = "succeeded";
+      yield env(3, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "yes" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1, "the answer is accepted once and not lost when Backstage restarts");
+  assert.equal(replyCalls, 2, "the reply is retried after the 502");
+  assert.match(messageText(updates), /Answer applied\./);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("a 502 while fetching an open question is retried and the question is not lost", async (t) => {
+  const questions = [{ questionId: "ask-1", runId: "run-1", question: "Keep it?", options: ["yes", "no"] }];
+  let getCalls = 0;
+  let replied = false;
+  /** @type {() => void} */
+  let releaseEvents = () => {};
+  const afterReply = new Promise((resolve) => {
+    releaseEvents = () => resolve(undefined);
+  });
+  const client = {
+    createAgent: async () => agentView({ status: "running" }),
+    getAgent: async () => {
+      getCalls += 1;
+      if (getCalls === 1) throw new BackstageError("GET", `${API}/agents/${AGENT}`, 502, "bad gateway");
+      return agentView({ status: replied ? "succeeded" : "needs_input", openQuestions: replied ? [] : questions });
+    },
+    reply: async () => {
+      replied = true;
+      releaseEvents();
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      yield env(1, "run-1", { type: "agent.run_started", runId: "run-1", reason: "initial" });
+      yield env(2, "run-1", { type: "agent.status", status: "needs_input" });
+      await afterReply;
+      yield env(3, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+      yield env(4, "run-2", { type: "assistant.message", text: "Answered after retry.", parent_call_id: null });
+      yield env(5, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "yes" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask after restart") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1, "the question reaches T3 once Backstage is back");
+  assert.equal(getCalls, 3, "fetching the question is retried after the 502");
+  assert.match(messageText(updates), /Answered after retry\./);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("an accepted answer survives a T3 restart while POST /reply is failing", async (t) => {
+  const questions = [{ questionId: "ask-1", runId: "run-1", question: "Which branch prefix?", options: ["feat", "fix"] }];
+  /** @type {() => void} */
+  let replyStarted = () => {};
+  const started = new Promise((resolve) => {
+    replyStarted = () => resolve(undefined);
+  });
+  const firstClient = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: questions }),
+    getAgent: async () => agentView({ status: "needs_input", openQuestions: questions }),
+    reply: async () => {
+      replyStarted();
+      return new Promise(() => {});
+    },
+  };
+  const first = scriptedBridge({
+    client: firstClient,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "feat" } }),
+  });
+  t.after(() => removeState(first.stateDir));
+  const { sessionId } = /** @type {any} */ (await first.bridge.onRequest("session/new", { cwd: first.stateDir }));
+  void first.bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask once") });
+  await started;
+
+  let delivered = false;
+  let secondReplies = 0;
+  const secondClient = {
+    createAgent: async () => assert.fail("the restart must reuse the existing agent"),
+    getAgent: async () => agentView({ status: delivered ? "succeeded" : "needs_input", openQuestions: delivered ? [] : questions }),
+    reply: async () => {
+      secondReplies += 1;
+      delivered = true;
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+      yield env(2, "run-2", { type: "assistant.message", text: "Stored answer applied.", parent_call_id: null });
+      yield env(3, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const second = scriptedBridge({ client: secondClient, stateDir: first.stateDir });
+  await second.bridge.onRequest("session/load", { sessionId, cwd: first.stateDir });
+  const result = await second.bridge.onRequest("session/prompt", {
+    sessionId,
+    prompt: prompt("Continue where you left off. Your last turn was cut short."),
+  });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(second.elicitations.length, 0, "the saved answer is posted without asking T3 again");
+  assert.equal(secondReplies, 1, "the stored answer reaches Backstage after the restart");
+  assert.match(messageText(second.updates), /Stored answer applied\./);
+});
+
+test("a 409 on /reply after a lost response is accepted when the question is no longer open", async (t) => {
+  const questions = [{ questionId: "ask-1", runId: "run-1", question: "Keep it?", options: ["yes", "no"] }];
+  let status = "needs_input";
+  let replyCalls = 0;
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: questions }),
+    getAgent: async () => agentView({ status, openQuestions: status === "needs_input" ? questions : [] }),
+    reply: async () => {
+      replyCalls += 1;
+      if (replyCalls === 1) {
+        status = "running";
+        throw new TypeError("fetch failed after Backstage applied the answer");
+      }
+      throw new BackstageError("POST", `${API}/agents/${AGENT}/reply`, 409, '{"error":"no_such_open_question"}');
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+      yield env(2, "run-2", { type: "assistant.message", text: "Already applied.", parent_call_id: null });
+      status = "succeeded";
+      yield env(3, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask once") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1);
+  assert.equal(replyCalls, 2, "the reply is retried once and the 409 is reconciled");
+  assert.match(messageText(updates), /Already applied\./);
 });

@@ -62,7 +62,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 1. Open a T3 project whose folder has a GitHub `origin` remote.
 2. Create a normal new thread and select **Cloud agent** with the `sol` model.
 3. Type your request and send it. No `delegate_task` call or `<user_request>` wrapper is needed.
-4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
+4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch. If Backstage is restarting, the bridge keeps retrying the answer and the thread continues by itself when Backstage is back.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
 The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.

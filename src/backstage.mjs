@@ -22,12 +22,13 @@ export function backstageClient(config) {
   const base = `${config.backstageUrl.replace(/\/+$/, "")}/api/cloud-agents`;
   const auth = { authorization: `Bearer ${config.token}` };
 
-  /** @param {string} method @param {string} path @param {unknown} [body] */
-  async function call(method, path, body) {
+  /** @param {string} method @param {string} path @param {unknown} [body] @param {AbortSignal} [signal] */
+  async function call(method, path, body, signal) {
     const res = await fetch(`${base}${path}`, {
       method,
       headers: body === undefined ? auth : { ...auth, "content-type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal === undefined ? {} : { signal }),
     });
     const text = await res.text();
     if (!res.ok) throw new BackstageError(method, path, res.status, text);
@@ -39,10 +40,10 @@ export function backstageClient(config) {
   return {
     /** @param {CreateAgentRequest} request @returns {Promise<Agent>} */
     createAgent: (request) => call("POST", "/agents", request),
-    /** @param {string} id @returns {Promise<Agent>} */
-    getAgent: (id) => call("GET", agentPath(id)),
-    /** @param {string} id @param {string} questionId @param {string} answer */
-    reply: (id, questionId, answer) => call("POST", `${agentPath(id)}/reply`, { questionId, answer }),
+    /** @param {string} id @param {AbortSignal} [signal] @returns {Promise<Agent>} */
+    getAgent: (id, signal) => call("GET", agentPath(id), undefined, signal),
+    /** @param {string} id @param {string} questionId @param {string} answer @param {AbortSignal} [signal] */
+    reply: (id, questionId, answer, signal) => call("POST", `${agentPath(id)}/reply`, { questionId, answer }, signal),
     /** @param {string} id @param {string} text */
     message: (id, text) => call("POST", `${agentPath(id)}/messages`, { text }),
     /** @param {string} id */

@@ -17,7 +17,7 @@
 | `models` | none | `[]` | Extra models: `{id, name, harness, model, effort?}`. |
 | `repo` | none | the folder's `origin` | `owner/name` for every new agent. |
 | `base` | none | the `origin` default branch, else `main` | Base branch for every new agent. |
-| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id and last event seq are kept. |
+| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id, last event seq, and accepted but undelivered question answers are kept. |
 
 The bridge fails to start without a URL or a token. The token appears only in the `Authorization: Bearer` header.
 
@@ -51,6 +51,8 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/set_model` | none. The bridge rejects an unknown model id and stores the id for the session's next agent. A session that already has an agent keeps that agent's model. |
 | `session/set_mode` | none. The bridge returns an empty result. |
 | `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
+
+A Backstage 5xx or network failure while fetching an agent, following events, or posting a reply is retried every second, up to 30 times; a 4xx fails the turn unless a 409 reply shows the question was already answered. The bridge saves an answer in the session before posting it, so a Backstage or T3 restart does not lose the question or its answer. Stop aborts the retry and clears unsent answers.
 
 ## Backstage events to T3
 
