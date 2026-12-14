@@ -1,6 +1,6 @@
 // @ts-check
 // Model test of the turn lifecycle: runs the real bridge through every interleaving of Stop,
-// of a stream break, and of a T3 restart. The fake Backstage turns each client call (and each
+// of a stream break, of a T3 restart, and of a Backstage restart. The fake Backstage turns each client call (and each
 // envelope of the event stream, and each T3 question) into a numbered step that the test
 // releases one at a time, so every point between two steps is reached exactly once.
 import assert from "node:assert/strict";
@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 
+import { BackstageError } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 /**
@@ -90,6 +91,12 @@ class World {
     this.delivered = 0;
     this.connections = 0;
     this.replied = false;
+    /** @type {string[]} */
+    this.acceptedAnswers = [];
+    this.failuresLeft = 0;
+    this.loseNextResponse = false;
+    this.lastDroppedStream = 0;
+    this.dismissNext = false;
     this.stopped = false;
     this.cancelled = false;
     /** @type {string | null} */
@@ -118,6 +125,22 @@ class World {
   agent() {
     const status = this.status();
     return { id: AGENT_ID, status, ...(status === "needs_input" ? { openQuestions: this.scenario.questions } : {}) };
+  }
+
+  /** @param {number} calls @param {boolean} responseLost */
+  restartBackstage(calls, responseLost) {
+    this.failuresLeft = calls;
+    this.loseNextResponse = responseLost;
+    this.lastDroppedStream = this.connections;
+  }
+
+  /** @template T @param {() => T} effect @returns {T} */
+  serve(effect) {
+    if (this.failuresLeft === 0) return effect();
+    this.failuresLeft--;
+    if (this.loseNextResponse) effect();
+    this.loseNextResponse = false;
+    throw new BackstageError("CALL", `/agents/${AGENT_ID}`, 502, "Bad Gateway");
   }
 
   wake() {
@@ -175,17 +198,21 @@ class World {
       /** @param {string} id */
       getAgent(id) {
         world.record("getAgent", [id]);
-        return world.gate("getAgent", () => world.agent());
+        return world.gate("getAgent", () => world.serve(() => world.agent()));
       },
       /** @param {string} id @param {string} questionId @param {string} answer */
       reply(id, questionId, answer) {
         world.record("reply", [id, questionId, answer]);
-        return world.gate("reply", () => {
-          world.replied = true;
-          world.available = world.log.length;
-          world.wake();
-          return null;
-        });
+        return world.gate("reply", () =>
+          world.serve(() => {
+            if (world.replied) throw new BackstageError("POST", `/agents/${id}/reply`, 409, `Question ${questionId} already has an answer`);
+            world.replied = true;
+            world.acceptedAnswers.push(answer);
+            world.available = world.log.length;
+            world.wake();
+            return null;
+          }),
+        );
       },
       /** @param {string} id @param {string} text */
       message(id, text) {
@@ -211,10 +238,12 @@ class World {
         world.record("events", [id, after]);
         const connection = ++world.connections;
         if (signal.aborted) throw abortError();
+        world.serve(() => null);
         let cursor = connection > 1 && world.resume === "overlap" && after >= 0 ? after - 1 : after;
         let sent = 0;
         for (;;) {
           if (signal.aborted) throw abortError();
+          if (connection <= world.lastDroppedStream) throw new TypeError("terminated");
           if (connection === 1 && sent === world.breakAfter) {
             if (world.breakMode === "eof") return;
             if (world.breakMode === "finish") return void (world.visible = world.log[world.available - 1].seq);
@@ -256,7 +285,11 @@ class World {
       request(method, params) {
         world.record(method, [params]);
         const content = Object.fromEntries(world.scenario.questions.map((q) => [q.questionId, ANSWER]));
-        return world.gate(method, () => ({ action: "accept", content }));
+        return world.gate(method, () => {
+          if (!world.dismissNext) return { action: "accept", content };
+          world.dismissNext = false;
+          return { action: "cancel" };
+        });
       },
     };
     return connection;
@@ -314,7 +347,7 @@ async function drive(world, turn, hooks = {}) {
       continue;
     }
     hooks.timers?.runAll();
-    if (++idle > 25) return { hung: true };
+    if (++idle > 100) return { hung: true };
   }
 }
 
@@ -391,7 +424,7 @@ const baselines = Object.fromEntries(await Promise.all(STREAMS.map(async (name) 
 /** @param {Scenario} sc */
 const envelopeCount = (sc) => sc.firstRun.length + sc.afterReply.length;
 
-const counts = { P1: 0, P2: 0, P3: 0, P4: 0 };
+const counts = { P1: 0, P2: 0, P3: 0, P4: 0, P5: 0 };
 
 test("baselines: each turn ends with every tool item once and the final message", () => {
   for (const name of STREAMS) {
@@ -517,7 +550,109 @@ for (const name of STREAMS) {
   }
 }
 
+// P5: Backstage restarts at any call of a turn that carries a question or its answer.
+/** @typedef {{ world: World, turn: Promise<any> }} Started */
+/** @type {Record<string, () => Promise<Started>>} */
+const questionTurns = {
+  "a turn that asks the question": async () => {
+    const world = new World(scenarios["opencode-needs-input"]);
+    const { turn } = await startTurn(world, stateDir(), BRIEF);
+    return { world, turn };
+  },
+  "a turn resumed after T3 restarts on the open question": async () => {
+    const world = new World(scenarios["opencode-needs-input"]);
+    const dir = stateDir();
+    const first = await startTurn(world, dir, BRIEF);
+    const cut = await drive(world, first.turn, { before: (_, label) => (label === "elicitation/create" ? "drop" : undefined) });
+    assert.ok(cut.dropped);
+    first.acp.dead = true;
+    world.pending = [];
+    const second = world.bridge(dir, "B");
+    await second.bridge.onRequest("session/load", { sessionId: first.sessionId, cwd: dir });
+    return { world, turn: second.bridge.onRequest("session/prompt", { sessionId: first.sessionId, prompt: [{ type: "text", text: RESUME }] }) };
+  },
+  "a message that answers a dismissed question": async () => {
+    const world = new World(scenarios["opencode-needs-input"]);
+    world.dismissNext = true;
+    const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
+    assert.equal((await drive(world, turn)).value?.stopReason, "end_turn");
+    return { world, turn: bridge.onRequest("session/prompt", { sessionId, prompt: [{ type: "text", text: ANSWER }] }) };
+  },
+};
+/** @param {World} world */
+const formsShown = (world) => world.calls.filter((c) => c.method === "elicitation/create").length;
+
+for (const [name, start] of Object.entries(questionTurns)) {
+  const expected = await start();
+  const before = expected.world.steps.length;
+  const result = (await drive(expected.world, expected.turn)).value;
+  const steps = expected.world.steps.slice(before);
+
+  test(`P5 baseline: ${name} posts the answer once and finishes`, () => {
+    assert.equal(result?.stopReason, "end_turn");
+    assert.deepEqual(expected.world.acceptedAnswers, [ANSWER]);
+    assert.ok(steps.includes("getAgent") && steps.includes("reply"));
+  });
+
+  for (const [index, label] of steps.entries()) {
+    if (label !== "getAgent" && label !== "reply") continue;
+    for (const responseLost of label === "reply" ? [false, true] : [false]) {
+      for (const calls of [1, 2, 5]) {
+        counts.P5++;
+        const title = `P5 Backstage ${responseLost ? "takes the call, then answers" : "answers"} 502 to ${calls} calls from step ${index + 1} (${label}) of ${name}`;
+        test(title, async (t) => {
+          t.mock.timers.enable({ apis: ["setTimeout"] });
+          const { world, turn } = await start();
+          const first = world.steps.length;
+          const outcome = await drive(world, turn, {
+            before: (step) => void (step === first + index + 1 && world.restartBackstage(calls, responseLost)),
+            timers: t.mock.timers,
+          });
+          assert.ok(outcome.value, `${title}: ${describeOutcome(outcome, world)}`);
+          assert.equal(outcome.value.stopReason, "end_turn", `${title}: stopReason`);
+          assert.equal(world.failuresLeft, 0, `${title}: the outage was not used up`);
+          assert.deepEqual(world.acceptedAnswers, [ANSWER], `${title}: answers Backstage accepted`);
+          assert.equal(formsShown(world), formsShown(expected.world), `${title}: the user is asked again`);
+          assertSameUpdates(title, expected.world.updatesOf(), world.updatesOf());
+        });
+      }
+    }
+
+    counts.P5++;
+    const title = `P5 Backstage stays down for 40 calls from step ${index + 1} (${label}) of ${name}`;
+    test(title, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { world, turn } = await start();
+      const first = world.steps.length;
+      const outcome = await drive(world, turn, {
+        before: (step) => void (step === first + index + 1 && world.restartBackstage(40, false)),
+        timers: t.mock.timers,
+      });
+      assert.match(outcome.error?.message ?? describeOutcome(outcome, world), /502/, `${title}: the turn must fail with Backstage's error`);
+    });
+  }
+}
+
+test("P5 Stop while the answer waits for Backstage posts nothing more to the agent", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = new World(scenarios["opencode-needs-input"]);
+  const { bridge, sessionId, turn } = await startTurn(world, stateDir(), BRIEF);
+  const outcome = await drive(world, turn, {
+    before(step, label) {
+      if (label === "reply") world.restartBackstage(1, false);
+      if (world.steps[step - 2] !== "reply") return;
+      world.cancelled = true;
+      bridge.onNotification("session/cancel", { sessionId });
+    },
+    timers: t.mock.timers,
+  });
+  await drain(world);
+  assert.equal(outcome.value?.stopReason, "cancelled", describeOutcome(outcome, world));
+  assert.ok(world.cancelled && world.stopped, "Stop reached Backstage");
+  assert.deepEqual(world.acceptedAnswers, []);
+});
+
 test("interleavings enumerated", (t) => {
-  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts, P4 ${counts.P4} clean ends during a finish`);
-  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0 && counts.P4 > 0);
+  t.diagnostic(`P1 ${counts.P1} Stop points, P2 ${counts.P2} stream breaks, P3 ${counts.P3} restarts, P4 ${counts.P4} clean ends during a finish, P5 ${counts.P5} Backstage outages`);
+  assert.ok(counts.P1 > 0 && counts.P2 > 0 && counts.P3 > 0 && counts.P4 > 0 && counts.P5 > 0);
 });

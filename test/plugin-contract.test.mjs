@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -525,6 +525,69 @@ test("needs_input with two open questions asks both and posts both answers befor
   );
   assert.equal(openedAfterReplies, 2, "the next run is followed only after both answers, as the plugin waits for a complete set");
   assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("a 502 between two answers repeats only the answer Backstage did not take", async (t) => {
+  const questions = [
+    { questionId: "ask-1", runId: "run-1", question: "Which branch prefix?", options: [] },
+    { questionId: "ask-2", runId: "run-1", question: "Which file name?", options: [] },
+  ];
+  /** @type {string[]} */
+  const accepted = [];
+  let outages = 1;
+  const open = () => questions.filter((q) => !accepted.some((a) => a.startsWith(q.questionId)));
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: questions }),
+    getAgent: async () => agentView({ status: open().length === 0 ? "succeeded" : "needs_input", openQuestions: open() }),
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      if (questionId === "ask-2" && outages-- > 0) throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+      if (!open().some((q) => q.questionId === questionId)) throw new BackstageError("POST", `/agents/${id}/reply`, 409, `Question ${questionId} already has an answer`);
+      accepted.push(`${questionId}=${answer}`);
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "feat", "ask-2": "src/fix.ts" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask twice") }), { stopReason: "end_turn" });
+  assert.deepEqual(accepted, ["ask-1=feat", "ask-2=src/fix.ts"]);
+  assert.equal(elicitations.length, 1);
+});
+
+test("an answer whose 502 hid its success is not posted to the next run's question of the same id", async (t) => {
+  // The runner numbers questions from ask-1 in every run.
+  const question = (/** @type {string} */ runId, /** @type {string} */ text) => ({ questionId: "ask-1", runId, question: text, options: [] });
+  let current = question("run-1", "Delete README.md?");
+  /** @type {string[]} */
+  const accepted = [];
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: [current] }),
+    getAgent: async () => agentView({ status: accepted.length === 2 ? "succeeded" : "needs_input", openQuestions: accepted.length === 2 ? [] : [current] }),
+    reply: async (/** @type {string} */ id, /** @type {string} */ _questionId, /** @type {string} */ answer) => {
+      accepted.push(`${current.runId}=${answer}`);
+      if (accepted.length > 1) return;
+      current = question("run-2", "Delete LICENSE?");
+      throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.status", status: "needs_input" });
+      yield env(2, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client,
+    onElicit: (params) => ({ action: "accept", content: { "ask-1": params.message === "Delete README.md?" ? "yes" : "no" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask in two runs") }), { stopReason: "end_turn" });
+  assert.deepEqual(elicitations.map((e) => e.message), ["Delete README.md?", "Delete LICENSE?"]);
+  assert.deepEqual(accepted, ["run-1=yes", "run-2=no"]);
 });
 
 // ---------------------------------------------------------------------------
