@@ -224,6 +224,8 @@ test("after a restart, session/load resumes the stream without repeating items",
   await first.until(() => first.updates.filter((u) => u.sessionUpdate === "tool_call").length >= 3);
   first.child.kill("SIGKILL");
   await new Promise((resolve) => first.child.once("exit", resolve));
+  const stored = JSON.parse(fs.readFileSync(path.join(tmp, "state", "sessions", `${sessionId}.json`), "utf8"));
+  assert.equal(stored.agentId, agentIdOf(first.updates), "the session file keeps the key earlier versions wrote");
 
   const t3 = await startFakeT3Mcp();
   t.after(t3.close);
