@@ -18,8 +18,9 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
+ * @typedef {import("./mapping.mjs").BudgetStop} BudgetStop
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, budgetUsd: number | null, budgetStop: BudgetStop | null }} SessionRecord
  * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
@@ -58,7 +59,15 @@ function sessionStore(stateDir) {
     save(session) {
       fs.mkdirSync(dir, { recursive: true });
       /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const record = {
+        cwd: session.cwd,
+        modelId: session.modelId,
+        agentId: session.agentId,
+        stream: session.stream,
+        linkedPrUrl: session.linkedPrUrl,
+        budgetUsd: session.budgetUsd,
+        budgetStop: session.budgetStop,
+      };
       const tmp = `${file(session.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file(session.id));
@@ -140,6 +149,26 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
+   * Stops the agent once per run when its running cost is over the session's budget.
+   * @param {Session} session @param {string} agentId @param {string | null} runId
+   * @returns {Promise<boolean>} whether the session is over budget
+   */
+  async function checkBudget(session, agentId, runId) {
+    const budgetUsd = session.budgetUsd;
+    if (budgetUsd === null || session.stream.costUsd <= budgetUsd) return false;
+    if (session.budgetStop?.runId === runId) return true;
+    try {
+      await client.stop(agentId);
+    } catch (error) {
+      process.stderr.write(`cloud-agent-acp budget stop failed: ${/** @type {Error} */ (error).message}\n`);
+      return true;
+    }
+    session.budgetStop = { costUsd: session.stream.costUsd, budgetUsd, runId };
+    store.save(session);
+    return true;
+  }
+
+  /**
    * Shows the agent's events until it reaches a terminal status.
    * @param {Session} session @param {Agent} agent @param {boolean} awaitingRun a message or answer was just sent, so the agent's current terminal status is stale
    * @param {AbortSignal} signal @returns {Promise<PromptResult>}
@@ -163,7 +192,9 @@ export function createBridge({ config, client, acp }) {
           awaitingRun = false;
           tailRead = false;
           for (const update of result.updates) show(session, update);
+          const overBudget = await checkBudget(session, agentId, envelope.runId);
           if (result.signal?.type === "needs_input") {
+            if (overBudget) continue;
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
@@ -203,7 +234,7 @@ export function createBridge({ config, client, acp }) {
   async function finish(session, agent) {
     await linkPullRequest(session, prUrlOf(agent, session.stream.lastRun));
     const error = errorOf(session.stream.statusError, session.stream.lastRun);
-    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError));
+    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError, session.budgetStop));
     if (agent.status === "failed") {
       throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${error ?? "see the thread"}`);
     }
@@ -235,6 +266,8 @@ export function createBridge({ config, client, acp }) {
         parent: { source: "t3", label: session.id },
       });
       session.agentId = agent.id;
+      session.budgetUsd = brief.budget ?? config.maxCostUsd ?? null;
+      session.budgetStop = null;
       store.save(session);
       if (signal.aborted) {
         await client.stop(agent.id);
@@ -309,6 +342,8 @@ export function createBridge({ config, client, acp }) {
             agentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
+            budgetUsd: null,
+            budgetStop: null,
             turn: null,
             t3: t3McpEndpoint(params.mcpServers),
           };
@@ -320,7 +355,15 @@ export function createBridge({ config, client, acp }) {
           const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
-          sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
+          sessions.set(id, {
+            ...record,
+            linkedPrUrl: record.linkedPrUrl ?? null,
+            budgetUsd: record.budgetUsd ?? null,
+            budgetStop: record.budgetStop ?? null,
+            id,
+            turn: null,
+            t3: t3McpEndpoint(params.mcpServers),
+          });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {
