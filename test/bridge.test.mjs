@@ -272,6 +272,19 @@ test("the brief's repo and model lines win over the folder and the default tier"
   await bridge.stop();
 });
 
+test("a brief budget stops the cloud agent and puts the budget line in the final message", async () => {
+  const bridge = startBridge();
+  const sessionId = await bridge.open();
+  await bridge.request("session/set_model", { sessionId, modelId: "opus" });
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("budget: 0.10\nscenario: success\nSpend carefully") });
+  assert.deepEqual(result, { stopReason: "cancelled" });
+  const agentId = agentIdOf(bridge.updates);
+  await bridge.until(() => requestsFor(agentId).length > 0);
+  assert.deepEqual(requestsFor(agentId).map((r) => r.path), [`/api/cloud-agents/agents/${agentId}/stop`]);
+  assert.match(messageText(bridge.updates), /Budget: stopped at \$0\.14, over the \$0\.10 budget\.$/);
+  await bridge.stop();
+});
+
 test("the token stays out of the bridge's output", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();

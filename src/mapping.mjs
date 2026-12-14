@@ -91,6 +91,9 @@ const toolCallId = (runId, callId) => `${runId ?? "run"}:${callId}`;
 /** @param {string} text */
 const paragraph = (text) => (text.endsWith("\n\n") ? text : `${text.trimEnd()}\n\n`);
 
+/** @param {number} a @param {number} b */
+const addUsd = (a, b) => Math.round((a + b) * 1e12) / 1e12;
+
 /** @param {unknown} value */
 const oneLine = (value) => {
   const text = String(value ?? "").split("\n").find((line) => line.trim().length > 0) ?? "";
@@ -163,7 +166,7 @@ export function step(state, envelope) {
       }
       break;
     case "usage": {
-      next.costUsd = state.costUsd + (event.cost_usd ?? 0);
+      next.costUsd = addUsd(state.costUsd, event.cost_usd ?? 0);
       updates.push({
         sessionUpdate: "usage_update",
         used: event.input_tokens + event.output_tokens,
@@ -228,8 +231,9 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {{ costUsd: number, maxCostUsd: number } | null} [budget]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +241,16 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget) {
+    const usd = (/** @type {number} */ amount) => `$${amount.toFixed(2)}`;
+    const precise = (/** @type {number} */ amount) => `$${amount.toFixed(12).replace(/0+$/, "").replace(/\.$/, "")}`;
+    let maxCost = usd(budget.maxCostUsd);
+    let cost = usd(budget.costUsd);
+    if (cost === maxCost && budget.costUsd !== budget.maxCostUsd) {
+      cost = precise(budget.costUsd);
+      maxCost = precise(budget.maxCostUsd);
+    }
+    lines.push(`Budget: stopped at ${cost}, over the ${maxCost} budget.`);
+  }
   return message(lines.join("\n"));
 }

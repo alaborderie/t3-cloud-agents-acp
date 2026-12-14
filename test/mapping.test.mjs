@@ -126,6 +126,13 @@ test("the final message carries the status, branch and PR URL", () => {
   );
 });
 
+test("the final message shows enough precision when cost and budget round to the same cents", () => {
+  const first = /** @type {any} */ (finalSummary({ id: "ag_1", status: "stopped" }, null, null, { costUsd: 0.1430238, maxCostUsd: 0.14 }));
+  assert.match(first.content.text, /\nBudget: stopped at \$0\.1430238, over the \$0\.14 budget\.$/);
+  const second = /** @type {any} */ (finalSummary({ id: "ag_1", status: "stopped" }, null, null, { costUsd: 0.1491, maxCostUsd: 0.149 }));
+  assert.match(second.content.text, /\nBudget: stopped at \$0\.1491, over the \$0\.149 budget\.$/);
+});
+
 test("a cancelled run's final message gives the error", () => {
   const { state } = run(envelopes("opencode-cancelled"));
   const summary = /** @type {any} */ (finalSummary({ id: "ag_2", status: "stopped" }, state.lastRun));

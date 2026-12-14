@@ -18,8 +18,9 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
+ * @typedef {import("./mapping.mjs").AgentEnvelope} AgentEnvelope
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, maxCostUsd: number | null, budgetStopped: boolean, questionRunId: string | null }} SessionRecord
  * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
@@ -58,7 +59,16 @@ function sessionStore(stateDir) {
     save(session) {
       fs.mkdirSync(dir, { recursive: true });
       /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const record = {
+        cwd: session.cwd,
+        modelId: session.modelId,
+        agentId: session.agentId,
+        stream: session.stream,
+        linkedPrUrl: session.linkedPrUrl,
+        maxCostUsd: session.maxCostUsd,
+        budgetStopped: session.budgetStopped,
+        questionRunId: session.questionRunId,
+      };
       const tmp = `${file(session.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file(session.id));
@@ -89,6 +99,43 @@ export function createBridge({ config, client, acp }) {
 
   /** @param {Session} session @param {string} text */
   const note = (session, text) => show(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
+
+  /** @param {Session} session */
+  const overBudget = (session) =>
+    session.maxCostUsd !== null && session.stream.costUsd > session.maxCostUsd;
+
+  /** Stops the agent once when its running cost goes over the session's budget. @param {Session} session @param {string} agentId */
+  async function stopForBudget(session, agentId) {
+    if (session.budgetStopped || !overBudget(session)) return false;
+    await client.stop(agentId);
+    session.budgetStopped = true;
+    store.save(session);
+    return true;
+  }
+
+  /** The stored cursor has reached the open question's run. @param {Session} session @param {Agent} agent */
+  const questionCaughtUp = (session, agent) => {
+    const questions = agent.openQuestions ?? [];
+    return questions.length === 0 || (session.questionRunId !== null && session.questionRunId === questions[0]?.runId);
+  };
+
+  /** @param {string} agentId @param {Agent} agent @param {string} text */
+  async function replyAll(agentId, agent, text) {
+    for (const q of agent.openQuestions ?? []) await client.reply(agentId, q.questionId, text);
+  }
+
+  /** @param {Session} session @param {string} agentId @param {AgentEnvelope} envelope */
+  async function apply(session, agentId, envelope) {
+    const result = step(session.stream, envelope);
+    if (result.state === session.stream) return null;
+    session.stream = result.state;
+    if (result.signal?.type === "needs_input") session.questionRunId = envelope.runId;
+    else if (result.signal?.type === "terminal") session.questionRunId = null;
+    store.save(session);
+    for (const update of result.updates) show(session, update);
+    await stopForBudget(session, agentId);
+    return { signal: result.signal };
+  }
 
   /** @param {string} modelId */
   function modelFields(modelId) {
@@ -142,31 +189,50 @@ export function createBridge({ config, client, acp }) {
   /**
    * Shows the agent's events until it reaches a terminal status.
    * @param {Session} session @param {Agent} agent @param {boolean} awaitingRun a message or answer was just sent, so the agent's current terminal status is stale
-   * @param {AbortSignal} signal @returns {Promise<PromptResult>}
+   * @param {AbortSignal} signal @param {string} [answer] a user answer held while unread events are reconciled
+   * @returns {Promise<PromptResult>}
    */
-  async function follow(session, agent, awaitingRun, signal) {
+  async function follow(session, agent, awaitingRun, signal, answer) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
-      if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-      awaitingRun = true;
-    }
     let failures = 0;
     let tailRead = false;
+    let ready = false;
     for (;;) {
       try {
+        if ((await stopForBudget(session, agentId)) && !TERMINAL_STATUSES.has(agent.status)) {
+          agent = await client.getAgent(agentId);
+        }
+        if (!ready) {
+          ready = true;
+          if (agent.status === "needs_input" && !awaitingRun) {
+            const caughtUp = session.stream.lastSeq < 0 || session.maxCostUsd === null || questionCaughtUp(session, agent);
+            if (caughtUp) {
+              if (answer !== undefined) {
+                await replyAll(agentId, agent, answer);
+                awaitingRun = true;
+              } else {
+                if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+                awaitingRun = true;
+              }
+            }
+          }
+        }
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
-          const result = step(session.stream, envelope);
-          if (result.state === session.stream) continue;
-          session.stream = result.state;
-          store.save(session);
+          const applied = await apply(session, agentId, envelope);
+          if (!applied) continue;
           failures = 0;
           awaitingRun = false;
           tailRead = false;
-          for (const update of result.updates) show(session, update);
-          if (result.signal?.type === "needs_input") {
-            if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-            awaitingRun = true;
-          } else if (result.signal?.type === "terminal") {
+          if (applied.signal?.type === "needs_input") {
+            if (session.budgetStopped || overBudget(session)) continue;
+            if (answer !== undefined) {
+              await replyAll(agentId, await client.getAgent(agentId), answer);
+              awaitingRun = true;
+            } else {
+              if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+              awaitingRun = true;
+            }
+          } else if (applied.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
           }
         }
@@ -176,6 +242,25 @@ export function createBridge({ config, client, acp }) {
           tailRead = true;
           continue;
         }
+      } catch (error) {
+        if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+        if (++failures > MAX_STREAM_FAILURES) throw error;
+      }
+      if (signal.aborted) throw new Cancelled();
+      await sleep(RECONNECT_MS, signal);
+    }
+  }
+
+  /** Replays unread events from a terminal agent before a follow-up. @param {Session} session @param {string} agentId @param {AbortSignal} signal */
+  async function drainTerminal(session, agentId, signal) {
+    let failures = 0;
+    for (;;) {
+      try {
+        for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
+          await apply(session, agentId, envelope);
+        }
+        return;
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
         if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
@@ -203,7 +288,11 @@ export function createBridge({ config, client, acp }) {
   async function finish(session, agent) {
     await linkPullRequest(session, prUrlOf(agent, session.stream.lastRun));
     const error = errorOf(session.stream.statusError, session.stream.lastRun);
-    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError));
+    const budget =
+      session.budgetStopped && session.maxCostUsd !== null && agent.status === "stopped"
+        ? { costUsd: session.stream.costUsd, maxCostUsd: session.maxCostUsd }
+        : null;
+    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError, budget));
     if (agent.status === "failed") {
       throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${error ?? "see the thread"}`);
     }
@@ -235,6 +324,7 @@ export function createBridge({ config, client, acp }) {
         parent: { source: "t3", label: session.id },
       });
       session.agentId = agent.id;
+      session.maxCostUsd = brief.budget ?? config.maxCostUsd ?? null;
       store.save(session);
       if (signal.aborted) {
         await client.stop(agent.id);
@@ -245,11 +335,22 @@ export function createBridge({ config, client, acp }) {
     }
     const agent = await client.getAgent(session.agentId);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
+    if (overBudget(session)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      if (session.maxCostUsd !== null && !questionCaughtUp(session, agent)) {
+        return follow(session, agent, false, signal, text);
+      }
+      await replyAll(agent.id, agent, text);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
+      if (session.maxCostUsd !== null) {
+        await drainTerminal(session, agent.id, signal);
+        const latest = await client.getAgent(agent.id);
+        if (session.budgetStopped || overBudget(session) || !TERMINAL_STATUSES.has(latest.status)) {
+          return follow(session, latest, false, signal);
+        }
+      }
       await client.message(agent.id, text);
       return follow(session, agent, true, signal);
     }
@@ -309,6 +410,9 @@ export function createBridge({ config, client, acp }) {
             agentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
+            maxCostUsd: null,
+            budgetStopped: false,
+            questionRunId: null,
             turn: null,
             t3: t3McpEndpoint(params.mcpServers),
           };
@@ -320,7 +424,16 @@ export function createBridge({ config, client, acp }) {
           const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
-          sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
+          sessions.set(id, {
+            ...record,
+            linkedPrUrl: record.linkedPrUrl ?? null,
+            maxCostUsd: record.maxCostUsd ?? null,
+            budgetStopped: record.budgetStopped ?? false,
+            questionRunId: record.questionRunId ?? null,
+            id,
+            turn: null,
+            t3: t3McpEndpoint(params.mcpServers),
+          });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {
