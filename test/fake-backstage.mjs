@@ -6,8 +6,10 @@
 // run after the answer replays the harness's success stream, which ends with a PR URL. A
 // brief that contains "scenario: success" skips the question. A brief that contains
 // "scenario: runner-pr" drops the agent's `gh pr create` call from every stream, as when the
-// runner opens the PR, so only run.finished carries the PR URL. POST /stop cancels the run
-// being replayed. Every request is printed as one JSON line, without the Authorization header.
+// runner opens the PR, so only run.finished carries the PR URL. A brief that contains
+// "scenario: restart-on-reply" restarts the fake on the agent's first POST /reply: for
+// `restartMs` every request gets a 502, and the open event streams drop. POST /stop cancels
+// the run being replayed. Every request is printed as one JSON line, without the Authorization header.
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -33,14 +35,16 @@ const loadStream = (name) =>
 
 /**
  * @typedef {{ method: string, path: string, body: any }} RecordedRequest
- * @typedef {{ port?: number, paceMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
+ * @typedef {{ port?: number, paceMs?: number, restartMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
  * @typedef {{ createDelayMs: number }} FakeControl
  */
 
 /** @param {FakeOptions} [options] */
 export async function startFakeBackstage(options = {}) {
   const paceMs = options.paceMs ?? 300;
+  const restartMs = options.restartMs ?? 3_000;
   const token = options.token ?? "cat_fake";
+  let down = false;
   /** @type {FakeControl} */
   const control = { createDelayMs: 0 };
   /** @type {RecordedRequest[]} */
@@ -48,6 +52,12 @@ export async function startFakeBackstage(options = {}) {
   /** @type {Map<string, any>} */
   const agents = new Map();
   let nextAgent = 1;
+
+  function restart() {
+    down = true;
+    setTimeout(() => (down = false), restartMs);
+    for (const agent of agents.values()) for (const close of agent.closers) close();
+  }
 
   /** @param {any} agent @param {any} event */
   function publish(agent, event) {
@@ -180,6 +190,7 @@ export async function startFakeBackstage(options = {}) {
       openQuestions: [],
       prUrl: null,
       parent: body.parent ?? null,
+      restartOnReply: /scenario:\s*restart-on-reply/i.test(body.prompt),
       runnerOpensPr: /scenario:\s*runner-pr/i.test(body.prompt),
       events: [],
       listeners: new Set(),
@@ -210,6 +221,12 @@ export async function startFakeBackstage(options = {}) {
     const route = url.pathname.replace(/^\/api\/cloud-agents/, "");
     const match = route.match(/^\/agents\/([^/]+)(?:\/(events|reply|messages|stop))?$/);
     const agent = match ? agents.get(decodeURIComponent(match[1])) : undefined;
+
+    if (req.method === "POST" && match?.[2] === "reply" && agent?.restartOnReply) {
+      agent.restartOnReply = false;
+      restart();
+    }
+    if (down) return send(res, 502, { error: "bad_gateway" });
 
     if (req.method === "POST" && route === "/agents") {
       if (!body?.repo || !body?.prompt) return send(res, 400, { error: "repo and prompt are required" });

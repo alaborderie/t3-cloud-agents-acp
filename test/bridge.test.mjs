@@ -21,7 +21,7 @@ let configFile = "";
 let project = "";
 
 before(async () => {
-  fake = await startFakeBackstage({ paceMs: 5 });
+  fake = await startFakeBackstage({ paceMs: 5, restartMs: 1_500 });
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-agent-acp-"));
   project = path.join(tmp, "project");
   fs.mkdirSync(project);
@@ -171,6 +171,19 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   assert.ok(bridge.updates.some((u) => u.sessionUpdate === "tool_call" && u.kind === "edit"), "tool items stream");
   assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
   await bridge.stop();
+});
+
+test("an answer sent while Backstage restarts reaches the agent once it is back, and the turn finishes", { timeout: 10_000 }, async (t) => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  t.after(() => bridge.child.kill());
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: restart-on-reply\nAsk before deleting README.md") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(bridge.elicitations.length, 1, "the question is asked once");
+  const replies = requestsFor(agentIdOf(bridge.updates));
+  assert.ok(replies.length >= 2, "the first answer hit the restart");
+  assert.ok(replies.every((r) => r.path.endsWith("/reply") && r.body.questionId === "ask-1" && r.body.answer === "no"));
+  assert.match(messageText(bridge.updates), /succeeded\.[^]*PR: .*pull\/3$/);
 });
 
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
