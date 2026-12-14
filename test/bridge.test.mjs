@@ -225,6 +225,11 @@ test("after a restart, session/load resumes the stream without repeating items",
   first.child.kill("SIGKILL");
   await new Promise((resolve) => first.child.once("exit", resolve));
 
+  const sessionFile = path.join(tmp, "state", "sessions", `${encodeURIComponent(sessionId)}.json`);
+  const saved = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  const { cloudAgentId, ...legacy } = saved;
+  fs.writeFileSync(sessionFile, JSON.stringify({ ...legacy, agentId: cloudAgentId }));
+
   const t3 = await startFakeT3Mcp();
   t.after(t3.close);
   const second = startBridge();
@@ -242,6 +247,9 @@ test("after a restart, session/load resumes the stream without repeating items",
   assert.match(messageText(second.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
   const agentId = agentIdOf(first.updates);
   assert.equal(fake.requests.filter((r) => r.method === "POST" && r.path === "/api/cloud-agents/agents" && r.body.prompt === "scenario: success\nRestart me").length, 1, "one agent");
+  const resaved = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  assert.equal(resaved.cloudAgentId, agentId);
+  assert.equal("agentId" in resaved, false);
   assert.deepEqual(requestsFor(agentId), [], "the restart sends nothing to the agent");
   assert.deepEqual(t3.calls.map((c) => [c.name, c.arguments]), [["link_pull_request", { url: PR_URL }]], "session/load's MCP server links the PR");
 });
