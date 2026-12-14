@@ -52,6 +52,12 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/set_mode` | none. The bridge returns an empty result. |
 | `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
 
+## Transient failures
+
+The bridge retries a network error or a 429 or 5xx response after one second, up to 30 times. It retries event streams, status reads, and replies. Stop cancels the wait. A 4xx fails the turn at once, except a 409 on a retried reply, which means an earlier attempt was accepted.
+
+The bridge keeps the open questions and the user's answer while a reply is retried. It does not show the T3 question again.
+
 ## Backstage events to T3
 
 | Event | ACP update | T3 shows |
