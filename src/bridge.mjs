@@ -19,8 +19,8 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
- * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, pendingReplies?: Record<string, string> }} SessionRecord
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, pendingReplies: Record<string, string>, id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
 
@@ -47,6 +47,27 @@ const unlessAborted = (promise, signal) =>
     promise.then(resolve, reject);
   });
 
+/** @param {unknown} error */
+const isPermanent = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
+
+/**
+ * Retries a Backstage call through a transient outage, such as a deploy returning 502s or
+ * refusing connections, until it succeeds, Backstage answers 4xx, or the turn is cancelled.
+ * @template T @param {() => Promise<T>} call @param {AbortSignal} signal @returns {Promise<T>}
+ */
+async function retryTransient(call, signal) {
+  for (;;) {
+    if (signal.aborted) throw new Cancelled();
+    try {
+      return await unlessAborted(call(), signal);
+    } catch (error) {
+      if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+      if (isPermanent(error)) throw error;
+    }
+    await sleep(RECONNECT_MS, signal);
+  }
+}
+
 /** @param {string} stateDir */
 function sessionStore(stateDir) {
   const dir = path.join(stateDir, "sessions");
@@ -58,7 +79,14 @@ function sessionStore(stateDir) {
     save(session) {
       fs.mkdirSync(dir, { recursive: true });
       /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const record = {
+        cwd: session.cwd,
+        modelId: session.modelId,
+        agentId: session.agentId,
+        stream: session.stream,
+        linkedPrUrl: session.linkedPrUrl,
+        pendingReplies: session.pendingReplies,
+      };
       const tmp = `${file(session.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file(session.id));
@@ -99,20 +127,77 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
-   * Shows the open questions as one T3 question and posts each answer.
+   * Posts one answer. A 409 after an accepted reply whose response was lost means the question
+   * is already gone, so that counts as delivered.
+   * @param {string} agentId @param {string} questionId @param {string} answer @param {AbortSignal} signal
+   */
+  async function sendReply(agentId, questionId, answer, signal) {
+    try {
+      await retryTransient(() => client.reply(agentId, questionId, answer), signal);
+    } catch (error) {
+      if (error instanceof BackstageError && error.status === 409) {
+        const latest = await retryTransient(() => client.getAgent(agentId), signal);
+        const stillOpen = (latest.openQuestions ?? []).some((q) => q.questionId === questionId);
+        if (latest.status !== "needs_input" || !stillOpen) return;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Stores answers on disk before posting them, then clears each one only after Backstage
+   * accepts it. A bridge restart or a Backstage outage therefore does not lose an answer.
+   * @param {Session} session @param {string} agentId @param {[string, string][]} entries @param {AbortSignal} signal
+   */
+  async function postReplies(session, agentId, entries, signal) {
+    if (entries.length === 0) return;
+    for (const [questionId, answer] of entries) session.pendingReplies[questionId] = answer;
+    store.save(session);
+    for (const [questionId, answer] of entries) {
+      await sendReply(agentId, questionId, answer, signal);
+      delete session.pendingReplies[questionId];
+      store.save(session);
+    }
+  }
+
+  /**
+   * Posts any saved answers first, then shows the still-open questions as one T3 question and
+   * posts each new answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await retryTransient(() => client.getAgent(agentId), signal);
     const questions = agent.openQuestions ?? [];
-    if (questions.length === 0) return "answered";
+    if (agent.status !== "needs_input" || questions.length === 0) {
+      if (Object.keys(session.pendingReplies).length > 0) {
+        session.pendingReplies = {};
+        store.save(session);
+      }
+      return "answered";
+    }
+    const openIds = new Set(questions.map((q) => q.questionId));
+    const stale = Object.keys(session.pendingReplies).filter((questionId) => !openIds.has(questionId));
+    if (stale.length > 0) {
+      for (const questionId of stale) delete session.pendingReplies[questionId];
+      store.save(session);
+    }
+    /** @type {[string, string][]} */
+    const stored = [];
+    for (const q of questions) {
+      const answer = session.pendingReplies[q.questionId];
+      if (answer !== undefined) stored.push([q.questionId, answer]);
+    }
+    if (stored.length > 0) await postReplies(session, agentId, stored, signal);
+    const answered = new Set(stored.map(([questionId]) => questionId));
+    const remaining = questions.filter((q) => !answered.has(q.questionId));
+    if (remaining.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
     const properties = Object.fromEntries(
-      questions.map((q, index) => [
+      remaining.map((q, index) => [
         q.questionId,
         {
           type: "string",
-          title: questions.length === 1 ? "Cloud agent" : `Question ${index + 1}`,
+          title: remaining.length === 1 ? "Cloud agent" : `Question ${index + 1}`,
           description: q.question,
           ...(q.options?.length ? { enum: q.options } : {}),
         },
@@ -122,7 +207,7 @@ export function createBridge({ config, client, acp }) {
       acp().request("elicitation/create", {
         sessionId: session.id,
         mode: "form",
-        message: questions.length === 1 ? questions[0].question : `The cloud agent asks ${questions.length} questions.`,
+        message: remaining.length === 1 ? remaining[0].question : `The cloud agent asks ${remaining.length} questions.`,
         requestedSchema: { type: "object", properties, required: Object.keys(properties) },
       }),
       signal,
@@ -130,12 +215,13 @@ export function createBridge({ config, client, acp }) {
     if (!isRecord(response) || response.action !== "accept") return "dismissed";
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
-    for (const q of questions) {
+    /** @type {[string, string][]} */
+    const entries = [];
+    for (const q of remaining) {
       const answer = content[q.questionId];
-      if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
-      }
+      if (answer !== undefined && answer !== null && String(answer).trim()) entries.push([q.questionId, String(answer)]);
     }
+    await postReplies(session, agentId, entries, signal);
     return "answered";
   }
 
@@ -178,7 +264,7 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+        if (isPermanent(error)) throw error;
         if (++failures > MAX_STREAM_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
@@ -243,14 +329,16 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agentId = session.agentId;
+    const agent = await retryTransient(() => client.getAgent(agentId), signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      const entries = (agent.openQuestions ?? []).map((q) => /** @type {[string, string]} */ ([q.questionId, text]));
+      await postReplies(session, agent.id, entries, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
-      await client.message(agent.id, text);
+      await retryTransient(() => client.message(agent.id, text), signal);
       return follow(session, agent, true, signal);
     }
     note(session, `Cloud agent ${agent.id} is ${agent.status}; Backstage takes a message only between runs, so this one was not sent.\n`);
@@ -276,6 +364,10 @@ export function createBridge({ config, client, acp }) {
   /** T3's Stop sends session/cancel; it stops the cloud agent, not only the turn. */
   async function cancel(/** @type {Session} */ session) {
     session.turn?.abort();
+    if (Object.keys(session.pendingReplies).length > 0) {
+      session.pendingReplies = {};
+      store.save(session);
+    }
     if (session.agentId === null) return;
     note(session, `Stopping cloud agent ${session.agentId}.\n`);
     try {
@@ -309,6 +401,7 @@ export function createBridge({ config, client, acp }) {
             agentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
+            pendingReplies: {},
             turn: null,
             t3: t3McpEndpoint(params.mcpServers),
           };
@@ -320,7 +413,14 @@ export function createBridge({ config, client, acp }) {
           const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
-          sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
+          sessions.set(id, {
+            ...record,
+            linkedPrUrl: record.linkedPrUrl ?? null,
+            pendingReplies: record.pendingReplies ?? {},
+            id,
+            turn: null,
+            t3: t3McpEndpoint(params.mcpServers),
+          });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {
