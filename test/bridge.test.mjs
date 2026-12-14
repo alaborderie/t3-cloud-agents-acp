@@ -246,6 +246,28 @@ test("after a restart, session/load resumes the stream without repeating items",
   assert.deepEqual(t3.calls.map((c) => [c.name, c.arguments]), [["link_pull_request", { url: PR_URL }]], "session/load's MCP server links the PR");
 });
 
+test("session files keep their format, so a session saved by another bridge version still loads", async (t) => {
+  const sessionFile = (/** @type {string} */ id) => path.join(tmp, "state", "sessions", `${id}.json`);
+  const first = startBridge();
+  t.after(first.stop);
+  const sessionId = await first.open();
+  await first.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nWrite hello") });
+  const agentId = agentIdOf(first.updates);
+  const { stream, ...saved } = JSON.parse(fs.readFileSync(sessionFile(sessionId), "utf8"));
+  assert.deepEqual(saved, { cwd: project, modelId: "flash", agentId, linkedPrUrl: null });
+  assert.deepEqual(Object.keys(stream).sort(), ["costUsd", "lastRun", "lastSeq", "statusError"]);
+
+  const earlier = { cwd: project, modelId: "flash", agentId, stream: { lastSeq: stream.lastSeq, lastRun: null, statusError: null, costUsd: 0 }, linkedPrUrl: null };
+  fs.writeFileSync(sessionFile("cas-earlier"), JSON.stringify(earlier));
+  const second = startBridge();
+  t.after(second.stop);
+  await second.request("initialize", { protocolVersion: 1 });
+  await second.request("session/load", { sessionId: "cas-earlier", cwd: project, mcpServers: [] });
+  await second.request("session/prompt", { sessionId: "cas-earlier", prompt: prompt("Also add a newline") });
+  assert.deepEqual(requestsFor(agentId).map((r) => [r.path, r.body]), [[`/api/cloud-agents/agents/${agentId}/messages`, { text: "Also add a newline" }]]);
+  assert.equal(agentIdOf(second.updates), undefined, "no second agent is created");
+});
+
 test("a follow-up message on a finished agent goes to /messages", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
