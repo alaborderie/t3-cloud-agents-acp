@@ -96,7 +96,7 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
-    const budget = lines[index].match(/^budget:\s*(\S+|[$\d].*?)\s*$/i);
+    const budget = lines[index].match(/^budget:\s*(\S*|[$\d].*?)\s*$/i);
     if (budget) {
       brief.budget = budgetUsd(budget[1]);
       continue;

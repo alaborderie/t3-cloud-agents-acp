@@ -148,7 +148,7 @@ test("over budget, a failed stop is retried and a question is not asked", async 
 });
 
 test("a budget that is not an amount fails before an agent starts", async () => {
-  for (const line of ["budget: $2.50", "budget: 2,50", "budget: 2.50 USD", "budget: 0", "budget: -1", "budget: none"]) {
+  for (const line of ["budget:", "budget: $2.50", "budget: 2,50", "budget: 2.50 USD", "budget: 0", "budget: -1", "budget: none"]) {
     assert.throws(() => parseBrief(`${line}\nDo it`), /is not an amount/, line);
   }
   assert.deepEqual(parseBrief("repo: o/r\nBudget: 2.50\nbase: dev\nDo it"), { repo: "o/r", budget: 2.5, base: "dev", prompt: "Do it" });
