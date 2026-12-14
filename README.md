@@ -67,7 +67,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 
 The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
 
-T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
+T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id, event cursor, and unsent answers on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
 While a T3 turn is active, use T3's queued-message control for a follow-up. Backstage rejects `/messages` during an active cloud run. If an ACP prompt reaches the bridge while that agent is still running, the bridge reports that the message was not sent and keeps following the run. Resend it after the run ends.
 

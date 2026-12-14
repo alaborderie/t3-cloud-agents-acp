@@ -52,6 +52,12 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/set_mode` | none. The bridge returns an empty result. |
 | `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
 
+## Backstage restarts
+
+The bridge retries network errors and 5xx responses from Backstage, one second apart, while the turn is active. A 4xx response fails the turn at once, except that a reply which conflicts because its question is no longer open counts as delivered. Before retrying a reply after an ambiguous failure, the bridge checks that the same run's question is still open; if it is not, the answer already took effect.
+
+Before posting answers to `POST /agents/:id/reply`, the bridge writes them to the session state file. It removes an answer only after Backstage accepts it. A saved answer matches only an open question with the same question id and run id. If an answer is still pending when the turn resumes, the bridge posts it before asking T3 again, so a Backstage restart or a bridge restart does not lose the question or its answer. Stop discards pending answers.
+
 ## Backstage events to T3
 
 | Event | ACP update | T3 shows |
