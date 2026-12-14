@@ -175,7 +175,10 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "terminal") {
-            return finish(session, await client.getAgent(agentId));
+            const latest = await client.getAgent(agentId);
+            if (TERMINAL_STATUSES.has(latest.status)) return finish(session, latest);
+            // A Stop left this status of an earlier run unread; a message has since started a new run.
+            continue;
           }
           if (result.signal?.type === "needs_input" && overBudget()) {
             // The run ended with a question before a stop reached it, so the agent still waits.

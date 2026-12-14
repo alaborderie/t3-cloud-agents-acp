@@ -168,6 +168,22 @@ test("the budget covers follow-up messages, and an agent over its budget takes n
   assert.equal(t3.final().at(-1), "Budget: stopped at $3.12, over the $2.50 budget.");
 });
 
+test("the budget covers the run that a message starts after a user's Stop", async () => {
+  const agent = scriptedAgent([{ events: [usage(2), says("stop me here"), says("unseen")] }, { events: [usage(1.12), says("too late")] }]);
+  const t3 = startBridge(agent.client, { maxCostUsd: 2.5 });
+  const sessionId = await t3.open();
+  const notify = t3.updates.push.bind(t3.updates);
+  t3.updates.push = (update) => {
+    if (update.content?.text.startsWith("stop me here")) t3.bridge.onNotification("session/cancel", { sessionId });
+    return notify(update);
+  };
+  assert.deepEqual(await t3.prompt(sessionId, "Do it"), { stopReason: "cancelled" });
+  assert.deepEqual(await t3.prompt(sessionId, "Carry on"), { stopReason: "cancelled" });
+  assert.equal(agent.calls.stop, 2, "the user's stop, then the budget's");
+  assert.ok(!agent.says().includes("too late"));
+  assert.equal(t3.final().at(-1), "Budget: stopped at $3.12, over the $2.50 budget.");
+});
+
 test("a restart keeps the agent's cost and budget, whatever the config says by then", async () => {
   const agent = scriptedAgent([{ events: [usage(2)] }, { events: [usage(1.12)] }]);
   const first = startBridge(agent.client, { maxCostUsd: 2.5 });
