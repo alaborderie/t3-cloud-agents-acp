@@ -36,7 +36,7 @@
  * @typedef {AgentMessageChunk | AgentThoughtChunk | ToolCallUpdate | ToolCallUpdateUpdate | UsageUpdate} SessionUpdate
  *
  * @typedef {{ status: RunStatus, branch: string, pr_url: string | null, error: string | null }} RunFinished
- * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number }} StreamState
+ * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number, lastStatus?: AgentStatus | null }} StreamState `lastStatus` is the agent's status at `lastSeq`; sessions from before this field have none
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
  */
@@ -76,7 +76,7 @@ const TOOL_KINDS = {
 
 /** @returns {StreamState} */
 export function initialStreamState(lastSeq = -1) {
-  return { lastSeq, lastRun: null, statusError: null, costUsd: 0 };
+  return { lastSeq, lastRun: null, statusError: null, costUsd: 0, lastStatus: null };
 }
 
 /** @param {string} text @returns {AgentMessageChunk} */
@@ -196,6 +196,7 @@ export function step(state, envelope) {
       if (event.reason !== "initial") updates.push(thought(`New cloud run started (${event.reason}).\n`));
       break;
     case "agent.status":
+      next.lastStatus = event.status;
       // The plugin decides some failures itself (the Job could not start, or the pod
       // vanished) and sends them only here, without a run.finished.
       next.statusError = event.status === "failed" ? event.error ?? null : null;

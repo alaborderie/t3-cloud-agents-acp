@@ -200,6 +200,28 @@ export function createBridge({ config, client, acp }) {
     }
   }
 
+  /**
+   * Whether the agent reached its current status while no bridge followed it, so the stored cost may be too low.
+   * @param {Session} session @param {Agent} agent
+   */
+  const isBehind = (session, agent) => session.stream.lastStatus !== undefined && session.stream.lastStatus !== agent.status;
+
+  /**
+   * Shows the events a finished or asking agent produced while no bridge followed it.
+   * @param {Session} session @param {Agent} agent @param {AbortSignal} signal
+   */
+  async function catchUp(session, agent, signal) {
+    if (!isBehind(session, agent)) return;
+    for await (const envelope of client.events(agent.id, session.stream.lastSeq, signal)) {
+      const result = step(session.stream, envelope);
+      session.stream = result.state;
+      store.save(session);
+      for (const update of result.updates) show(session, update);
+      // Backstage ends the stream of a finished agent, but keeps it open while the agent needs input.
+      if (agent.status === "needs_input" && result.signal?.type === "needs_input") return;
+    }
+  }
+
   /** T3 lists a PR on a thread only once it is linked; a failed link must not fail the run. */
   async function linkPullRequest(/** @type {Session} */ session, /** @type {string | null} */ url) {
     if (url === null || url === session.linkedPrUrl || session.t3 === null) return;
@@ -259,8 +281,11 @@ export function createBridge({ config, client, acp }) {
       return follow(session, agent, false, signal);
     }
     const agent = await client.getAgent(session.agentId);
-    if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
-    if (isOverBudget(session) && (agent.status === "needs_input" || TERMINAL_STATUSES.has(agent.status))) {
+    // When the bridge is behind, the stream replays the question after the cost that came before it.
+    if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, agent.status === "needs_input" && isBehind(session, agent), signal);
+    const betweenRuns = agent.status === "needs_input" || TERMINAL_STATUSES.has(agent.status);
+    if (betweenRuns) await catchUp(session, agent, signal);
+    if (betweenRuns && isOverBudget(session)) {
       // An answer or a message would start another run.
       show(session, {
         sessionUpdate: "agent_message_chunk",

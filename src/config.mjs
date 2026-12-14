@@ -90,7 +90,7 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
-    const budget = lines[index].match(/^budget:(.*)$/i)?.[1].trim();
+    const budget = lines[index].match(/^budget:([^]*)$/i)?.[1].trim();
     if (budget !== undefined) {
       brief.budgetUsd = /^\d+(\.\d+)?$/.test(budget) ? Number(budget) : 0;
       if (brief.budgetUsd === 0) throw new Error(`The brief's budget must be an amount of USD above 0, such as "budget: 2.50", not "${budget}"`);

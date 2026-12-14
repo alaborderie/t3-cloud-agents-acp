@@ -127,7 +127,6 @@ test("the budget covers follow-up messages, and an agent over it gets no more of
 test("the brief's budget wins over the config, and an agent without a budget is not stopped", async (t) => {
   const spend = () => fakeClient([[usage(3), status("succeeded")]]);
   for (const { config, text, stopped } of [
-    { config: 1, text: "Do it", stopped: true },
     { config: 1, text: "budget: 4\nDo it", stopped: false },
     { config: null, text: "repo: a/b\nbudget: 2.50\nbase: dev\nDo it", stopped: true },
     { config: null, text: "Do it", stopped: false },
@@ -170,9 +169,37 @@ test("a stop that Backstage fails is sent again, also by the bridge that resumes
   assert.match(t3.messages.at(-1) ?? "", /Budget: stopped at \$3\.00, over the \$1\.00 budget\./);
 });
 
+for (const end of ["succeeded", "needs_input"]) {
+  for (const text of [RESUME, "Go on"]) {
+    test(`a run that goes over the budget and ends ${end} while T3 is down gets no new run from "${text}"`, async (t) => {
+      const { client, posts } = fakeClient([[usage(3), status(end)], [status("succeeded")]]);
+      const t3 = setup(t, client, 1);
+      const session = await t3.open();
+      // T3 goes down before the bridge shows any event; the agent runs on.
+      const events = client.events;
+      let followed = false;
+      client.events = async function* () {
+        followed = true;
+        await new Promise(() => {});
+      };
+      void t3.send(session, "Do it");
+      while (!followed) await new Promise((resolve) => setImmediate(resolve));
+      client.events = events;
+      for await (const envelope of client.events(AGENT, -1)) if (envelope.event.status === end) break;
+
+      await t3.restart(session, null);
+      await t3.send(session, text);
+      assert.deepEqual(posts.filter((post) => post !== "stop"), ["create Do it"]);
+      assert.equal(t3.questions.length, 0);
+      assert.match(t3.messages.at(-1) ?? "", /Budget: (stopped|finished) at \$3\.00, over the \$1\.00 budget\./);
+    });
+  }
+}
+
 test("a budget that is not an amount above 0 is an error, not an agent without a budget", (t) => {
   for (const value of ["", "0", "-1", "abc", "2,50", "2.50 EUR"]) assert.throws(() => parseBrief(`budget: ${value}\nDo it`), /budget must be an amount/, value);
   assert.deepEqual(parseBrief("Budget: 2.50\nDo it"), { prompt: "Do it", budgetUsd: 2.5 });
+  assert.deepEqual(parseBrief("budget: 2.50\r\nrepo: a/b\r\nDo it"), { prompt: "Do it", budgetUsd: 2.5, repo: "a/b" }, "CRLF lines");
   assert.deepEqual(parseBrief("Do it\nbudget: lots"), { prompt: "Do it\nbudget: lots" }, "only the header counts");
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-budget-"));
