@@ -8,6 +8,7 @@ When the cloud agent ends a run with a blocking question, the child shows a T3 q
 - `question-read` lets the parent read the question and its options through `t3_pending_request`.
 - `question-reply` posts the answer to `POST /agents/:id/reply`.
 - `question-resume` lets the child continue to its final message after the answer.
+- `question-outage` posts the answer again when Backstage was down, and the child continues by itself.
 
 ## How to get to it (user POV)
 
@@ -20,6 +21,7 @@ When the cloud agent ends a run with a blocking question, the child shows a T3 q
 - **Read.** The check `the parent reads the question with its options` shows `Should I delete README.md?` with options `yes` and `no`.
 - **Reply.** The check `the answer reached POST /agents/<id>/reply` shows `{"questionId":"ask-1","answer":"yes"}`.
 - **Resume.** The result check for this child passes. See [delegate.md](delegate.md).
+- **Outage.** The proof script does not restart Backstage. On a kept instance, delegate the brief `scenario: restart-on-reply\nAsk before deleting README.md.` and answer its question with `t3_pending_request`. `fake-requests.jsonl` shows a first `POST /agents/<id>/reply`, then `GET /agents/<id>` and a second `POST /agents/<id>/reply` with the same body. The child then ends with its result, and the parent is asked only once.
 
 ## Gotchas
 

@@ -86,7 +86,7 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 ```
 
 - **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
-- **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
+- **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch. If Backstage is down for a few seconds, for example during a deploy, the bridge keeps the question and the answer and tries again. See [Backstage outages](docs/reference.md#backstage-outages).
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
 - **Retry.** Send a message to the child thread after it finishes. The bridge posts it to `POST /agents/:id/messages`, which starts a new run on the same branch.
@@ -116,7 +116,7 @@ The fake server prints each request it receives as one JSON line. The proof stor
 node test/fake-backstage.mjs --port 7480 --pace 400
 ```
 
-It accepts the token `cat_fake`. It replays the runner's recorded streams from `test/fixtures/streams`. These are copies of `runner/test/streams` in `alaborderie/backstage-plugin-cloud-agents`. An agent's first run asks one blocking question. The run after the answer ends with a PR URL. A brief that contains `scenario: success` skips the question. A brief that contains `scenario: runner-pr` drops the agent's `gh pr create` call from the streams, as when the runner opens the PR. T3 links a PR on its own when it sees that call, so the proof uses this scenario to check the bridge's link.
+It accepts the token `cat_fake`. It replays the runner's recorded streams from `test/fixtures/streams`. These are copies of `runner/test/streams` in `alaborderie/backstage-plugin-cloud-agents`. An agent's first run asks one blocking question. The run after the answer ends with a PR URL. A brief that contains `scenario: success` skips the question. A brief that contains `scenario: runner-pr` drops the agent's `gh pr create` call from the streams, as when the runner opens the PR. T3 links a PR on its own when it sees that call, so the proof uses this scenario to check the bridge's link. A brief that contains `scenario: restart-on-reply` makes the fake answer 502 and drop its event streams for 3 s, starting at the agent's first `POST /agents/:id/reply`.
 
 ## Develop
 
