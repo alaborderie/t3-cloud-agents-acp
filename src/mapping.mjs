@@ -231,12 +231,12 @@ export const isOverBudget = (costUsd, maxCostUsd) => maxCostUsd !== null && cost
 
 /**
  * Amounts have two decimals, and more only when two would misstate the budget or hide the overrun.
- * @param {number} costUsd @param {number} maxCostUsd
+ * @param {number} costUsd @param {number} maxCostUsd @param {AgentStatus} status a run that was already ending can outrun the stop
  */
-export function budgetLine(costUsd, maxCostUsd) {
+export function budgetLine(costUsd, maxCostUsd, status) {
   let digits = 2;
   while (digits < 10 && (Number(maxCostUsd.toFixed(digits)) !== maxCostUsd || costUsd.toFixed(digits) === maxCostUsd.toFixed(digits))) digits++;
-  return `Budget: stopped at $${costUsd.toFixed(digits)}, over the $${maxCostUsd.toFixed(digits)} budget.`;
+  return `Budget: ${status === "stopped" ? "stopped at" : "spent"} $${costUsd.toFixed(digits)}, over the $${maxCostUsd.toFixed(digits)} budget.`;
 }
 
 /**
@@ -244,7 +244,7 @@ export function budgetLine(costUsd, maxCostUsd) {
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
- * @param {string | null} [budget] the budget line, when the bridge stopped the agent over its budget
+ * @param {string | null} [budget] the budget line, when the agent went over its budget
  */
 export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);

@@ -200,9 +200,11 @@ test("an agent that finished before the budget stop reached it is not reported a
   const bridge = startBridge(configWith(t, { maxCostUsd: 2.5 }), backstage.client);
   backstage.agent.publish(usage(3.12));
   backstage.agent.publish({ type: "agent.status", status: "succeeded" });
-  assert.deepEqual(await bridge.send(await bridge.open(), "Go"), { stopReason: "end_turn" });
-  assert.match(bridge.messages.at(-1) ?? "", /^Cloud agent ag_1 succeeded\./);
-  assert.doesNotMatch(bridge.messages.join(""), /Budget:/);
+  const sessionId = await bridge.open();
+  assert.deepEqual(await bridge.send(sessionId, "Go"), { stopReason: "end_turn" });
+  assert.match(bridge.messages.at(-1) ?? "", /^Cloud agent ag_1 succeeded\.[^]*\nBudget: spent \$3\.12, over the \$2\.50 budget\.$/);
+  await bridge.send(sessionId, "More");
+  assert.match(bridge.messages.at(-1) ?? "", /^Message not sent: [^]*\nBudget: spent \$3\.12, over the \$2\.50 budget\.$/);
 });
 
 test("a budget that is not a positive number is refused", (t) => {
@@ -212,8 +214,8 @@ test("a budget that is not a positive number is refused", (t) => {
 });
 
 test("the budget line shows more decimals when two would misstate the amounts", () => {
-  assert.equal(budgetLine(3.1249, 2.5), "Budget: stopped at $3.12, over the $2.50 budget.");
-  assert.equal(budgetLine(2.504, 2.5), "Budget: stopped at $2.504, over the $2.500 budget.");
-  assert.equal(budgetLine(0.02, 0.005), "Budget: stopped at $0.020, over the $0.005 budget.");
+  assert.equal(budgetLine(3.1249, 2.5, "stopped"), "Budget: stopped at $3.12, over the $2.50 budget.");
+  assert.equal(budgetLine(2.504, 2.5, "stopped"), "Budget: stopped at $2.504, over the $2.500 budget.");
+  assert.equal(budgetLine(0.02, 0.005, "stopped"), "Budget: stopped at $0.020, over the $0.005 budget.");
   assert.equal(isOverBudget(0.1 + 0.2, 0.3), false);
 });

@@ -44,7 +44,7 @@ The budget covers every run of the agent. When the running cost from the `usage`
 The bridge knows only the cost that the harness reports, so the limit depends on the harness:
 
 - **OpenCode** (`flash`) reports a cost after each model step, and the bridge can stop it during a run. Under an OpenCode Go subscription that cost is 0, so the budget never applies.
-- **Claude Code** (`opus`) reports its cost once, at the end of a run. One run can go far over the budget. The budget then blocks the next run. If the run finishes before the stop arrives, its final message has no `Budget:` line.
+- **Claude Code** (`opus`) reports its cost once, at the end of a run. One run can go far over the budget. The budget then blocks the next run. If the run finishes before the stop takes effect, the line reads `Budget: spent $3.12, over the $2.50 budget.` instead.
 - **Codex** (`sol`) reports no cost, so the budget never applies.
 
 The bridge checks the budget only while it follows the agent in a turn.
@@ -87,7 +87,7 @@ The bridge checks the budget only while it follows the agent in a turn.
 | `agent.status` `failed` | final `agent_message_chunk`, then a JSON-RPC error | failed result delivered to the parent |
 | `agent.status` `stopped` | final `agent_message_chunk`, then `stopReason: cancelled` | cancelled |
 
-The final message reads `Cloud agent <id> <status>.`, then `Branch: <branch>` and `PR: <url or none>`. When the agent did not succeed, it also gives `Error: <error>`. When the bridge stopped the agent over its budget, the last line is the `Budget:` line. The bridge ignores `skills.ready`, `workspace.ready`, `session.started`, and event types it does not know.
+The final message reads `Cloud agent <id> <status>.`, then `Branch: <branch>` and `PR: <url or none>`. When the agent did not succeed, it also gives `Error: <error>`. When the agent went over its budget, the last line is the `Budget:` line. The bridge ignores `skills.ready`, `workspace.ready`, `session.started`, and event types it does not know.
 
 ## Pull request link
 

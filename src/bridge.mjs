@@ -90,8 +90,11 @@ export function createBridge({ config, client, acp }) {
   /** @param {Session} session @param {string} text */
   const note = (session, text) => show(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
 
-  /** The budget line when the agent's running cost is over its budget, else null. @param {Session} session */
-  const overBudget = ({ stream, maxCostUsd }) => (isOverBudget(stream.costUsd, maxCostUsd) ? budgetLine(stream.costUsd, maxCostUsd) : null);
+  /** @param {Session} session */
+  const overBudget = ({ stream, maxCostUsd }) => isOverBudget(stream.costUsd, maxCostUsd);
+
+  /** The budget line when the agent is over its budget, else null. @param {Session} session @param {Agent} agent */
+  const budgetOf = ({ stream, maxCostUsd }, agent) => (isOverBudget(stream.costUsd, maxCostUsd) ? budgetLine(stream.costUsd, maxCostUsd, agent.status) : null);
 
   /** @param {string} modelId */
   function modelFields(modelId) {
@@ -220,8 +223,7 @@ export function createBridge({ config, client, acp }) {
   async function finish(session, agent) {
     await linkPullRequest(session, prUrlOf(agent, session.stream.lastRun));
     const error = errorOf(session.stream.statusError, session.stream.lastRun);
-    const budget = agent.status === "stopped" ? overBudget(session) : null;
-    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError, budget));
+    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError, budgetOf(session, agent)));
     if (agent.status === "failed") {
       throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${error ?? "see the thread"}`);
     }
@@ -264,14 +266,13 @@ export function createBridge({ config, client, acp }) {
     }
     const agent = await client.getAgent(session.agentId);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
-    const spent = overBudget(session);
-    if (agent.status === "needs_input" && !spent) {
+    if (agent.status === "needs_input" && !overBudget(session)) {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
-      if (spent) {
-        const text = `Message not sent: cloud agent ${agent.id} is over its budget. Start a new thread for a new agent.\n${spent}`;
+      if (overBudget(session)) {
+        const text = `Message not sent: cloud agent ${agent.id} is over its budget. Start a new thread for a new agent.\n${budgetOf(session, agent)}`;
         show(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
         return { stopReason: "end_turn" };
       }
