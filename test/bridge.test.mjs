@@ -225,6 +225,13 @@ test("after a restart, session/load resumes the stream without repeating items",
   first.child.kill("SIGKILL");
   await new Promise((resolve) => first.child.once("exit", resolve));
 
+  // Rewrite the saved record in the old on-disk shape to cover the upgrade path.
+  const sessionFile = path.join(tmp, "state", "sessions", `${encodeURIComponent(sessionId)}.json`);
+  const stored = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  assert.ok("cloudAgentId" in stored);
+  const { cloudAgentId, ...legacy } = stored;
+  fs.writeFileSync(sessionFile, JSON.stringify({ ...legacy, agentId: cloudAgentId }));
+
   const t3 = await startFakeT3Mcp();
   t.after(t3.close);
   const second = startBridge();
