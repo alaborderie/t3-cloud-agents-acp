@@ -71,6 +71,8 @@ T3 keeps the thread and its ACP session id. The bridge persists the Backstage ag
 
 While a T3 turn is active, use T3's queued-message control for a follow-up. Backstage rejects `/messages` during an active cloud run. If an ACP prompt reaches the bridge while that agent is still running, the bridge reports that the message was not sent and keeps following the run. Resend it after the run ends.
 
+If Backstage restarts during a deploy, the bridge retries reading the open question and posting the answer up to 30 times per call, so the thread continues without another answer from you.
+
 The final message gives the agent id, branch, and PR URL. The bridge also links the PR to the thread. **Stop** stops the cloud agent.
 
 ## Launch a cloud agent from a parent thread
