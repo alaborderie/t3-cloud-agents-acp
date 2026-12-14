@@ -267,7 +267,7 @@ class World {
     this.bridgeTag = tag;
     const acp = this.acp(tag);
     const bridge = createBridge({
-      config: { backstageUrl: "", token: "", stateDir: dir, repo: "alaborderie/cloud-agent-runner-sandbox", base: "main", defaultModel: "sol", models: [{ id: "sol", name: "Sol", tier: "sol" }] },
+      config: { backstageUrl: "", token: "", stateDir: dir, repo: "alaborderie/cloud-agent-runner-sandbox", base: "main", defaultModel: "sol", models: [{ id: "sol", name: "Sol", tier: "sol" }], maxCostUsd: null },
       client: /** @type {any} */ (this.client()),
       acp: () => /** @type {any} */ (acp),
     });
