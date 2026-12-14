@@ -25,4 +25,5 @@ When the cloud agent ends a run with a blocking question, the child shows a T3 q
 
 - The fake asks only after the first run ends with `needs_input`. The bridge asks when `agent.status` is `needs_input`, not on each `question` event.
 - A question that does not block shows as reasoning, not as a T3 question.
+- The proof does not restart Backstage. `npm test` covers a restart at every step of the question in the P5 cases of `test/lifecycle.test.mjs`, and over stdio in `an answer given while Backstage restarts reaches the agent, and the thread carries on`.
 - If the user dismisses the question, the turn ends with "still needs input". A later message to the child is posted as the answer.
