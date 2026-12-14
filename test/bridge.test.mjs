@@ -173,6 +173,98 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("a 502 on POST /reply during a Backstage restart is retried and the turn finishes", { timeout: 5_000 }, async () => {
+  fake.control.replyFailures = 1;
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1, "the answered question is not asked again");
+    const agentId = agentIdOf(bridge.updates);
+    const replies = requestsFor(agentId).filter((r) => r.path.endsWith("/reply"));
+    assert.deepEqual(
+      replies.map((r) => r.body),
+      [
+        { questionId: "ask-1", answer: "no" },
+        { questionId: "ask-1", answer: "no" },
+      ],
+      "the same answer is retried",
+    );
+    assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.replyFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("a 502 while reading open questions after needs_input does not lose the question", { timeout: 5_000 }, async () => {
+  fake.control.getAgentFailures = 1;
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1, "the question reaches T3 after Backstage recovers");
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(
+      requestsFor(agentId).filter((r) => r.path.endsWith("/reply")).map((r) => r.body),
+      [{ questionId: "ask-1", answer: "no" }],
+    );
+    assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.getAgentFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("an answer survives a bridge restart while POST /reply is failing", { timeout: 5_000 }, async () => {
+  fake.control.replyFailures = Number.MAX_SAFE_INTEGER;
+  const first = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  /** @type {ReturnType<typeof startBridge> | null} */
+  let second = null;
+  let firstExited = false;
+  try {
+    const sessionId = await first.open();
+    void first.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") }).catch(() => {});
+    await first.until(() => agentIdOf(first.updates) !== undefined);
+    const agentId = agentIdOf(first.updates);
+    await first.until(() => requestsFor(agentId).some((r) => r.path.endsWith("/reply")));
+    const exited = new Promise((resolve) => first.child.once("exit", resolve));
+    first.child.kill("SIGKILL");
+    await exited;
+    firstExited = true;
+
+    fake.control.replyFailures = 0;
+    second = startBridge();
+    await second.request("initialize", { protocolVersion: 1 });
+    await second.request("session/load", { sessionId, cwd: project });
+    const result = await second.request("session/prompt", {
+      sessionId,
+      prompt: prompt("Continue where you left off. Your last turn was cut short."),
+    });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(second.elicitations.length, 0, "the answered question is not asked again");
+    assert.deepEqual(
+      requestsFor(agentId).filter((r) => r.path.endsWith("/reply")).map((r) => r.body),
+      [
+        { questionId: "ask-1", answer: "no" },
+        { questionId: "ask-1", answer: "no" },
+      ],
+      "the persisted answer is sent once more after the restart",
+    );
+    assert.match(messageText(second.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.replyFailures = 0;
+    if (!firstExited) {
+      const exited = new Promise((resolve) => first.child.once("exit", resolve));
+      first.child.kill("SIGKILL");
+      await exited;
+    }
+    if (second) await second.stop();
+  }
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
