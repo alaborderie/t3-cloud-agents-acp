@@ -36,7 +36,7 @@
  * @typedef {AgentMessageChunk | AgentThoughtChunk | ToolCallUpdate | ToolCallUpdateUpdate | UsageUpdate} SessionUpdate
  *
  * @typedef {{ status: RunStatus, branch: string, pr_url: string | null, error: string | null }} RunFinished
- * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number }} StreamState
+ * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, status: AgentStatus | null, costUsd: number }} StreamState
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
  */
@@ -76,7 +76,7 @@ const TOOL_KINDS = {
 
 /** @returns {StreamState} */
 export function initialStreamState(lastSeq = -1) {
-  return { lastSeq, lastRun: null, statusError: null, costUsd: 0 };
+  return { lastSeq, lastRun: null, statusError: null, status: null, costUsd: 0 };
 }
 
 /** @param {string} text @returns {AgentMessageChunk} */
@@ -163,7 +163,7 @@ export function step(state, envelope) {
       }
       break;
     case "usage": {
-      next.costUsd = state.costUsd + (event.cost_usd ?? 0);
+      next.costUsd = Math.round((state.costUsd + (event.cost_usd ?? 0)) * 1e7) / 1e7;
       updates.push({
         sessionUpdate: "usage_update",
         used: event.input_tokens + event.output_tokens,
@@ -198,6 +198,7 @@ export function step(state, envelope) {
     case "agent.status":
       // The plugin decides some failures itself (the Job could not start, or the pod
       // vanished) and sends them only here, without a run.finished.
+      next.status = event.status;
       next.statusError = event.status === "failed" ? event.error ?? null : null;
       if (event.status === "needs_input") signal = { type: "needs_input" };
       else if (TERMINAL_STATUSES.has(event.status)) signal = { type: "terminal", status: event.status };
@@ -228,14 +229,25 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {{ costUsd: number, budgetUsd: number } | null} [budget]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
   const lines = [`Cloud agent ${agent.id} ${agent.status}.`];
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
+  if (budget) lines.push(`Budget: stopped at $${formatUsd(budget.costUsd)}, over the $${formatUsd(budget.budgetUsd)} budget.`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
   return message(lines.join("\n"));
+}
+
+/**
+ * At least two decimal places, with up to seven for usage precision.
+ * @param {number} usd
+ */
+function formatUsd(usd) {
+  const [whole, fraction = ""] = usd.toFixed(7).replace(/\.?0+$/, "").split(".");
+  return `${whole}.${fraction.padEnd(2, "0")}`;
 }

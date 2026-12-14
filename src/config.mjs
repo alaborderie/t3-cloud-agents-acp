@@ -7,9 +7,9 @@ import * as path from "node:path";
 
 /**
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
- * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
- * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
- * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
+ * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, maxCostUsd?: number | null, stateDir: string }} Config
+ * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string, budget?: number }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, maxCostUsd?: number, stateDir?: string }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -21,6 +21,22 @@ export const TIER_MODELS = [
 
 /** @param {string} file */
 const readTrimmed = (file) => fs.readFileSync(file, "utf8").trim();
+
+const COST_DECIMALS = 7;
+
+/**
+ * @param {unknown} value @param {string} field @returns {number}
+ */
+function validateBudget(value, field) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${field} must be a finite, nonnegative number`);
+  }
+  const scaled = value * 10 ** COST_DECIMALS;
+  if (Math.abs(scaled - Math.round(scaled)) > 1e-6) {
+    throw new Error(`${field} can have at most ${COST_DECIMALS} decimal places`);
+  }
+  return value;
+}
 
 /**
  * Reads `--config <file>`, else $CLOUD_AGENT_ACP_CONFIG, else ~/.config/cloud-agent-acp/config.json.
@@ -43,6 +59,7 @@ export function loadConfig(argv, env) {
   const models = [...TIER_MODELS, ...(raw.models ?? [])];
   const defaultModel = raw.defaultModel ?? "flash";
   if (!models.some((m) => m.id === defaultModel)) throw new Error(`Unknown defaultModel ${defaultModel}`);
+  const maxCostUsd = raw.maxCostUsd == null ? null : validateBudget(raw.maxCostUsd, "maxCostUsd");
   return {
     backstageUrl,
     token,
@@ -50,6 +67,7 @@ export function loadConfig(argv, env) {
     defaultModel,
     repo: raw.repo ?? null,
     base: raw.base ?? null,
+    maxCostUsd,
     stateDir:
       raw.stateDir ??
       path.join(env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"), "cloud-agent-acp"),
@@ -75,7 +93,7 @@ export function userRequest(blocks) {
 }
 
 /**
- * Leading `repo:`, `base:` and `branch:` lines override the defaults and are removed.
+ * Leading `repo:`, `base:`, `branch:` and `budget:` lines override the defaults and are removed.
  * @param {string} text @returns {Brief}
  */
 export function parseBrief(text) {
@@ -84,9 +102,16 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
-    const header = lines[index].match(/^(repo|base|branch):\s*(\S+)\s*$/i);
+    const header = lines[index].match(/^(repo|base|branch|budget):\s*(\S+)\s*$/i);
     if (!header) break;
-    brief[/** @type {"repo" | "base" | "branch"} */ (header[1].toLowerCase())] = header[2];
+    const key = header[1].toLowerCase();
+    if (key === "budget") {
+      const budget = Number(header[2]);
+      if (!Number.isFinite(budget) || budget < 0) throw new Error(`Invalid budget: ${header[2]}`);
+      brief.budget = validateBudget(budget, "budget");
+    } else {
+      brief[/** @type {"repo" | "base" | "branch"} */ (key)] = header[2];
+    }
   }
   brief.prompt = lines.slice(index).join("\n").trim();
   return brief;
