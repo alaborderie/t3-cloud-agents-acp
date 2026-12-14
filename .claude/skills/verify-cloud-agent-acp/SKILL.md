@@ -17,7 +17,7 @@ npm test
 node scripts/t3-proof.mjs --keep
 ```
 
-Run `npm test` before you start the kept instance: its proof-guard tests fail while a kept proof holds port 47811. `npm test` runs every `test/*.test.mjs` file (hundreds of tests, about 6 s): the mapping and stdio tests, the plugin-contract tests, which run the bridge against a local server that speaks the real plugin's framing, statuses, and errors, the lifecycle tests, which stop and restart the bridge at every step, and the reconnect, proof-guard, no-`any`, and docs-drift checks. The proof does the rest:
+Run `npm test` before you start the kept instance: its proof-guard tests fail while a kept proof holds port 47811. `npm test` runs every `test/*.test.mjs` file (hundreds of tests, about 10 s): the mapping and stdio tests, the plugin-contract tests, which run the bridge against a local server that speaks the real plugin's framing, statuses, and errors, the lifecycle tests, which stop the bridge, restart it, and take Backstage down at every step, and the reconnect, proof-guard, no-`any`, and docs-drift checks. The proof does the rest:
 
 - It installs T3 0.1.7 into `~/t3-acp-proof`, unless that version is already there. This needs network access to `t3.codes` and GitHub.
 - It writes `~/t3-acp-proof/userdata/settings.json` with two providers: `cloudAgent` (the bridge) and `scriptedParent` (`test/t3/scripted-parent.mjs`). The scripted parent turns each JSON message into one T3 MCP tool call, so no paid model is needed.
