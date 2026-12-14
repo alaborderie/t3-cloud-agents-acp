@@ -246,6 +246,34 @@ test("after a restart, session/load resumes the stream without repeating items",
   assert.deepEqual(t3.calls.map((c) => [c.name, c.arguments]), [["link_pull_request", { url: PR_URL }]], "session/load's MCP server links the PR");
 });
 
+test("a session stored with the old agentId field still loads and keeps its cloud agent", async (t) => {
+  const first = startBridge();
+  const sessionId = await first.open();
+  await first.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nLegacy record") });
+  const agentId = agentIdOf(first.updates);
+  await first.stop();
+
+  const sessionFile = path.join(tmp, "state", "sessions", `${encodeURIComponent(sessionId)}.json`);
+  const saved = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  const legacy = { ...saved, agentId: saved.cloudAgentId };
+  delete legacy.cloudAgentId;
+  fs.writeFileSync(sessionFile, JSON.stringify(legacy));
+
+  const second = startBridge();
+  t.after(second.stop);
+  await second.request("initialize", { protocolVersion: 1 });
+  await second.request("session/load", { sessionId, cwd: project });
+  const result = await second.request("session/prompt", { sessionId, prompt: prompt("Follow up on the legacy record") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(
+    requestsFor(agentId).map((r) => [r.path, r.body]),
+    [[`/api/cloud-agents/agents/${agentId}/messages`, { text: "Follow up on the legacy record" }]],
+  );
+  const reloaded = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  assert.equal(reloaded.cloudAgentId, agentId);
+  assert.equal(Object.hasOwn(reloaded, "agentId"), false);
+});
+
 test("a follow-up message on a finished agent goes to /messages", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
