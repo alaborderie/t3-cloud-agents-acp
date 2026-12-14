@@ -1,0 +1,35 @@
+// @ts-check
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+/**
+ * @typedef {import("./mapping.mjs").StreamState} StreamState
+ * @typedef {{ cwd: string, modelId: string, cloudAgentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
+ * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: import("./t3-mcp.mjs").T3McpEndpoint | null }} Session
+ */
+
+/** @param {string} stateDir */
+export function sessionStore(stateDir) {
+  const dir = path.join(stateDir, "sessions");
+  const file = (/** @type {string} */ id) => path.join(dir, `${encodeURIComponent(id)}.json`);
+  return {
+    /** @param {string} id @returns {SessionRecord | null} */
+    load: (id) => {
+      if (!fs.existsSync(file(id))) return null;
+      /** @type {SessionRecord & { agentId?: string | null }} */
+      const parsed = JSON.parse(fs.readFileSync(file(id), "utf8"));
+      if (!("agentId" in parsed)) return parsed;
+      const { agentId, ...rest } = parsed;
+      return { ...rest, cloudAgentId: rest.cloudAgentId ?? agentId ?? null };
+    },
+    /** @param {Session} session */
+    save(session) {
+      fs.mkdirSync(dir, { recursive: true });
+      /** @type {SessionRecord} */
+      const record = { cwd: session.cwd, modelId: session.modelId, cloudAgentId: session.cloudAgentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const tmp = `${file(session.id)}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(record));
+      fs.renameSync(tmp, file(session.id));
+    },
+  };
+}

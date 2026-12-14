@@ -246,6 +246,37 @@ test("after a restart, session/load resumes the stream without repeating items",
   assert.deepEqual(t3.calls.map((c) => [c.name, c.arguments]), [["link_pull_request", { url: PR_URL }]], "session/load's MCP server links the PR");
 });
 
+test("a session saved with the legacy agentId field still resumes its cloud agent", async (t) => {
+  const first = startBridge();
+  const sessionId = await first.open();
+  void first.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nLegacy restart") }).catch(() => {});
+  await first.until(() => first.updates.filter((u) => u.sessionUpdate === "tool_call").length >= 3);
+  first.child.kill("SIGKILL");
+  await new Promise((resolve) => first.child.once("exit", resolve));
+
+  const stateFile = path.join(tmp, "state", "sessions", `${encodeURIComponent(sessionId)}.json`);
+  const record = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  const { cloudAgentId, ...rest } = record;
+  fs.writeFileSync(stateFile, JSON.stringify({ ...rest, agentId: cloudAgentId ?? record.agentId }));
+
+  const t3 = await startFakeT3Mcp();
+  t.after(t3.close);
+  const second = startBridge();
+  t.after(second.stop);
+  await second.request("initialize", { protocolVersion: 1 });
+  await second.request("session/load", { sessionId, cwd: project, mcpServers: t3.servers });
+  const result = await second.request("session/prompt", {
+    sessionId,
+    prompt: prompt("Continue where you left off. Your last turn was cut short."),
+  });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  const agentId = agentIdOf(first.updates);
+  assert.equal(fake.requests.filter((r) => r.method === "POST" && r.path === "/api/cloud-agents/agents" && r.body.prompt === "scenario: success\nLegacy restart").length, 1, "one agent");
+  assert.deepEqual(requestsFor(agentId), [], "the legacy session still points at its agent");
+  const saved = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.ok("cloudAgentId" in saved && !("agentId" in saved), "the saved session uses the renamed field");
+});
+
 test("a follow-up message on a finished agent goes to /messages", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
