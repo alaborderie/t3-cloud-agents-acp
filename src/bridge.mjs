@@ -1,26 +1,23 @@
 // @ts-check
 // ACP agent that runs each T3 session as one Backstage cloud agent.
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
 
 import { RpcError, acpNotification, acpRequest, isRecord } from "./acp.mjs";
 import { BackstageError } from "./backstage.mjs";
 import { parseBrief, resolveTarget, userRequest } from "./config.mjs";
-import { TERMINAL_STATUSES, errorOf, finalSummary, initialStreamState, prUrlOf, step } from "./mapping.mjs";
+import { TERMINAL_STATUSES, initialStreamState, step } from "./mapping.mjs";
+import { sessionStore } from "./session-store.mjs";
+import { errorOf, finalSummary, prUrlOf } from "./summary.mjs";
 import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
 
 /**
+ * @import { Session } from "./session-store.mjs"
  * @typedef {import("./config.mjs").Config} Config
  * @typedef {import("./backstage.mjs").BackstageClient} BackstageClient
  * @typedef {import("./backstage.mjs").Agent} Agent
  * @typedef {import("./acp.mjs").Connection} Connection
  * @typedef {import("./acp.mjs").ContentBlock} ContentBlock
- * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
- * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
- * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
 
@@ -46,25 +43,6 @@ const unlessAborted = (promise, signal) =>
     signal.addEventListener("abort", () => reject(new Cancelled()), { once: true });
     promise.then(resolve, reject);
   });
-
-/** @param {string} stateDir */
-function sessionStore(stateDir) {
-  const dir = path.join(stateDir, "sessions");
-  const file = (/** @type {string} */ id) => path.join(dir, `${encodeURIComponent(id)}.json`);
-  return {
-    /** @param {string} id @returns {SessionRecord | null} */
-    load: (id) => (fs.existsSync(file(id)) ? JSON.parse(fs.readFileSync(file(id), "utf8")) : null),
-    /** @param {Session} session */
-    save(session) {
-      fs.mkdirSync(dir, { recursive: true });
-      /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
-      const tmp = `${file(session.id)}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(record));
-      fs.renameSync(tmp, file(session.id));
-    },
-  };
-}
 
 /** @param {{ config: Config, client: BackstageClient, acp: () => Connection }} deps */
 export function createBridge({ config, client, acp }) {
@@ -222,7 +200,7 @@ export function createBridge({ config, client, acp }) {
   /** @param {Session} session @param {ContentBlock[]} blocks @param {AbortSignal} signal @returns {Promise<PromptResult>} */
   async function prompt(session, blocks, signal) {
     const text = userRequest(blocks);
-    if (session.agentId === null) {
+    if (session.cloudAgentId === null) {
       const brief = parseBrief(text);
       const { repo, base } = resolveTarget(brief, config, session.cwd);
       const agent = await client.createAgent({
@@ -234,7 +212,7 @@ export function createBridge({ config, client, acp }) {
         ...modelFields(session.modelId),
         parent: { source: "t3", label: session.id },
       });
-      session.agentId = agent.id;
+      session.cloudAgentId = agent.id;
       store.save(session);
       if (signal.aborted) {
         await client.stop(agent.id);
@@ -243,7 +221,7 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await client.getAgent(session.cloudAgentId);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
@@ -276,10 +254,10 @@ export function createBridge({ config, client, acp }) {
   /** T3's Stop sends session/cancel; it stops the cloud agent, not only the turn. */
   async function cancel(/** @type {Session} */ session) {
     session.turn?.abort();
-    if (session.agentId === null) return;
-    note(session, `Stopping cloud agent ${session.agentId}.\n`);
+    if (session.cloudAgentId === null) return;
+    note(session, `Stopping cloud agent ${session.cloudAgentId}.\n`);
     try {
-      await client.stop(session.agentId);
+      await client.stop(session.cloudAgentId);
     } catch (error) {
       process.stderr.write(`cloud-agent-acp stop failed: ${/** @type {Error} */ (error).message}\n`);
     }
@@ -306,7 +284,7 @@ export function createBridge({ config, client, acp }) {
             id: `cas-${randomUUID()}`,
             cwd: params.cwd ?? process.cwd(),
             modelId: config.defaultModel,
-            agentId: null,
+            cloudAgentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
             turn: null,
