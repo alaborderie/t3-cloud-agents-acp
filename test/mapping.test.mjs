@@ -131,3 +131,18 @@ test("a cancelled run's final message gives the error", () => {
   const summary = /** @type {any} */ (finalSummary({ id: "ag_2", status: "stopped" }, state.lastRun));
   assert.match(summary.content.text, /^Cloud agent ag_2 stopped\.\nBranch: test\/opencode-20261104-133323\nPR: none\nError: /);
 });
+
+test("the final message puts the budget stop after the PR and before the error", () => {
+  const summary = /** @type {any} */ (
+    finalSummary(
+      { id: "ag_3", status: "stopped" },
+      { status: "cancelled", branch: "cloud-agent/ag_3", pr_url: "https://example.com/pr/1", error: "boom" },
+      null,
+      { costUsd: 3.123, budgetUsd: 2.5 },
+    )
+  );
+  assert.equal(
+    summary.content.text,
+    "Cloud agent ag_3 stopped.\nBranch: cloud-agent/ag_3\nPR: https://example.com/pr/1\nBudget: stopped at $3.12, over the $2.50 budget.\nError: boom",
+  );
+});

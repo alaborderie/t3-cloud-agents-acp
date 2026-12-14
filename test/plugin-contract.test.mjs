@@ -132,6 +132,7 @@ function scriptedBridge(options) {
     stateDir,
     repo: "o/r",
     base: "main",
+    maxCostUsd: null,
     defaultModel: "flash",
     models: [{ id: "flash", name: "Cloud flash", tier: "flash" }],
   };
@@ -151,6 +152,7 @@ function httpBridge(url) {
     stateDir,
     repo: "o/r",
     base: "main",
+    maxCostUsd: null,
     defaultModel: "flash",
     models: [{ id: "flash", name: "Cloud flash", tier: "flash" }],
   };
