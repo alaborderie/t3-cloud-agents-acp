@@ -98,6 +98,12 @@ export function createBridge({ config, client, acp }) {
     return { harness: choice.harness, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) };
   }
 
+  /** Forgets the last run's status, since the run just started can end in the same one while T3 is down. @param {Session} session */
+  function expectNewRun(session) {
+    session.stream = { ...session.stream, lastStatus: null };
+    store.save(session);
+  }
+
   /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
@@ -130,12 +136,16 @@ export function createBridge({ config, client, acp }) {
     if (!isRecord(response) || response.action !== "accept") return "dismissed";
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
+    let answered = 0;
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
         await client.reply(agentId, q.questionId, String(answer));
+        answered++;
       }
     }
+    // Backstage starts the next run only once every question has an answer.
+    if (answered === questions.length) expectNewRun(session);
     return "answered";
   }
 
@@ -296,13 +306,12 @@ export function createBridge({ config, client, acp }) {
     }
     if (agent.status === "needs_input") {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      expectNewRun(session);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
       await client.message(agent.id, text);
-      // The new run can end in the same status as the last one while T3 is down.
-      session.stream = { ...session.stream, lastStatus: null };
-      store.save(session);
+      expectNewRun(session);
       return follow(session, agent, true, signal);
     }
     note(session, `Cloud agent ${agent.id} is ${agent.status}; Backstage takes a message only between runs, so this one was not sent.\n`);
