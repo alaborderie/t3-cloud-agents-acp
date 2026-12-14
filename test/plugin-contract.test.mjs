@@ -366,6 +366,95 @@ test("a 5xx and a dropped socket mid-follow are retried, and the turn then finis
   assert.match(text, /Cloud agent ag_audit succeeded\./);
 });
 
+/** @param {string[]} questions */
+async function startQuestionApi(questions) {
+  const state = { requestsToFail: 0, loseNextReplyResponse: false };
+  /** @type {{ runId: string, answer: string }[]} */
+  const answers = [];
+  /** @type {ReturnType<typeof env>[]} */
+  const events = [];
+  /** @type {Set<http.ServerResponse>} */
+  const streams = new Set();
+  const runId = () => `run-${answers.length + 1}`;
+  const view = () => {
+    const question = questions[answers.length];
+    return agentView(question ? { status: "needs_input", openQuestions: [{ questionId: "ask-1", runId: runId(), question, options: [] }] } : { status: "succeeded" });
+  };
+  const run = () => {
+    for (const event of [{ type: "agent.status", status: "running" }, { type: "agent.status", status: view().status }]) {
+      const row = env(events.length + 1, runId(), event);
+      events.push(row);
+      for (const res of streams) res.write(sse(row));
+    }
+    if (view().status === "succeeded") for (const res of streams) res.end();
+  };
+  const badGateway = (/** @type {http.ServerResponse} */ res) => (res.writeHead(502, { "content-type": "text/html" }), res.end("<h1>502 Bad Gateway</h1>"));
+  const api = await startApi((req, res, url, body) => {
+    if (state.requestsToFail > 0) return state.requestsToFail--, badGateway(res);
+    const route = `${req.method} ${url.pathname.slice(API.length)}`;
+    if (route === "POST /agents") return run(), send(res, 201, agentView({ status: "queued" }));
+    if (route === `GET /agents/${AGENT}`) return send(res, 200, view());
+    if (route === `GET /agents/${AGENT}/events`) {
+      res.writeHead(200, SSE_HEADERS);
+      res.write(": connected\n\n");
+      for (const row of events) if (row.seq > Number(url.searchParams.get("after") ?? 0)) res.write(sse(row));
+      if (view().status === "succeeded") return res.end();
+      streams.add(res);
+      return res.on("close", () => streams.delete(res));
+    }
+    if (route === `POST /agents/${AGENT}/reply`) {
+      if (view().status !== "needs_input") return send(res, 409, backstageError("ConflictError", `Agent ${AGENT} is ${view().status}, not needs_input`, 409));
+      answers.push({ runId: runId(), answer: body.answer });
+      run();
+      if (!state.loseNextReplyResponse) return send(res, 202, view());
+      state.loseNextReplyResponse = false;
+      return badGateway(res);
+    }
+    send(res, 404, backstageError("NotFoundError", `no route ${route}`, 404));
+  });
+  return { ...api, state, answers };
+}
+
+test("a reply that Backstage stored before its 502 is not sent again to the next run's question with the same id", { timeout: 10_000 }, async (t) => {
+  const api = await startQuestionApi(["Delete README.md?", "Delete LICENSE?"]);
+  t.after(api.close);
+  api.state.loseNextReplyResponse = true;
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client: backstageClient({ backstageUrl: api.url, token: TOKEN }),
+    onElicit: (params) => ({ action: "accept", content: { "ask-1": `answer to ${params.message}` } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask twice") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(elicitations.map((e) => e.message), ["Delete README.md?", "Delete LICENSE?"]);
+  assert.deepEqual(api.answers, [
+    { runId: "run-1", answer: "answer to Delete README.md?" },
+    { runId: "run-2", answer: "answer to Delete LICENSE?" },
+  ]);
+});
+
+test("an answer sent as a thread message while Backstage restarts reaches it once it is back", { timeout: 10_000 }, async (t) => {
+  const api = await startQuestionApi(["Delete README.md?"]);
+  t.after(api.close);
+  const { bridge, updates, stateDir } = scriptedBridge({
+    client: backstageClient({ backstageUrl: api.url, token: TOKEN }),
+    onElicit: () => ({ action: "cancel" }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask once") });
+  assert.match(messageText(updates), /still needs input/);
+
+  api.state.requestsToFail = 2;
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Keep it") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(api.answers, [{ runId: "run-1", answer: "Keep it" }]);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
 // ---------------------------------------------------------------------------
 // 1. Route shapes the fake does not reproduce: 422 and the 202 agent bodies.
 
