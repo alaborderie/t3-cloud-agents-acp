@@ -173,6 +173,54 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("a 502 from POST /reply during a Backstage restart is retried without asking again", { timeout: 5_000 }, async () => {
+  fake.control.replyFailures = 1;
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1, "the question is shown once");
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(
+      requestsFor(agentId)
+        .filter((r) => r.path.endsWith("/reply"))
+        .map((r) => r.body),
+      [
+        { questionId: "ask-1", answer: "no" },
+        { questionId: "ask-1", answer: "no" },
+      ],
+      "the failed reply is retried with the same answer",
+    );
+    assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.replyFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("a 502 from GET /agents/:id when a question arrives is retried and the question still reaches T3", { timeout: 5_000 }, async () => {
+  fake.control.getAgentFailures = 1;
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1, "the question is not lost");
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(
+      requestsFor(agentId)
+        .filter((r) => r.path.endsWith("/reply"))
+        .map((r) => r.body),
+      [{ questionId: "ask-1", answer: "no" }],
+    );
+    assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.getAgentFailures = 0;
+    await bridge.stop();
+  }
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();

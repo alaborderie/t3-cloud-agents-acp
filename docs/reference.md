@@ -52,6 +52,8 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/set_mode` | none. The bridge returns an empty result. |
 | `session/close` | none. The bridge aborts the running turn and forgets the session. It does not stop the cloud agent. |
 
+The bridge retries `GET /agents/:id` and `POST /agents/:id/reply` after a 5xx or network failure, once per second up to 30 times, so a Backstage restart does not lose a question or its answer. Before retrying a reply, it checks that the same question from the same run is still open. If it is closed, the earlier attempt applied it, the old answer is discarded, and the turn continues. A 409 on a retried reply is accepted when that same question is no longer open. Any other 4xx fails the turn at once, and so do exhausted retries.
+
 ## Backstage events to T3
 
 | Event | ACP update | T3 shows |

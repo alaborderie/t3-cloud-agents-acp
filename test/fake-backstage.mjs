@@ -34,7 +34,7 @@ const loadStream = (name) =>
 /**
  * @typedef {{ method: string, path: string, body: any }} RecordedRequest
  * @typedef {{ port?: number, paceMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
- * @typedef {{ createDelayMs: number }} FakeControl
+ * @typedef {{ createDelayMs: number, getAgentFailures: number, replyFailures: number }} FakeControl
  */
 
 /** @param {FakeOptions} [options] */
@@ -42,7 +42,7 @@ export async function startFakeBackstage(options = {}) {
   const paceMs = options.paceMs ?? 300;
   const token = options.token ?? "cat_fake";
   /** @type {FakeControl} */
-  const control = { createDelayMs: 0 };
+  const control = { createDelayMs: 0, getAgentFailures: 0, replyFailures: 0 };
   /** @type {RecordedRequest[]} */
   const requests = [];
   /** @type {Map<string, any>} */
@@ -224,9 +224,19 @@ export async function startFakeBackstage(options = {}) {
     }
     if (!match || !agent) return send(res, 404, { error: "not_found" });
     const action = match[2];
-    if (req.method === "GET" && !action) return send(res, 200, view(agent));
+    if (req.method === "GET" && !action) {
+      if (control.getAgentFailures > 0) {
+        control.getAgentFailures--;
+        return send(res, 502, { error: "bad_gateway" });
+      }
+      return send(res, 200, view(agent));
+    }
     if (req.method === "GET" && action === "events") return streamEvents(agent, req, res, url);
     if (req.method === "POST" && action === "reply") {
+      if (control.replyFailures > 0) {
+        control.replyFailures--;
+        return send(res, 502, { error: "bad_gateway" });
+      }
       const question = agent.openQuestions.find((/** @type {any} */ q) => q.questionId === body?.questionId);
       if (agent.status !== "needs_input" || !question) return send(res, 409, { error: "no_such_open_question" });
       agent.answers.set(question.questionId, String(body.answer));
