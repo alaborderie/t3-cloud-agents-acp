@@ -173,6 +173,79 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("a 502 while fetching the open question keeps the question and its answer", { timeout: 4_000 }, async (t) => {
+  fake.control.getAgentStatuses.push(502);
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(bridge.elicitations.length, 1, "the question is shown once");
+  const agentId = agentIdOf(bridge.updates);
+  assert.deepEqual(requestsFor(agentId).map((r) => [r.path, r.body]), [
+    [`/api/cloud-agents/agents/${agentId}/reply`, { questionId: "ask-1", answer: "no" }],
+  ]);
+  assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+});
+
+test("a 502 on POST /reply retries the same answer and finishes the turn", { timeout: 4_000 }, async (t) => {
+  fake.control.replyStatuses.push(502);
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(bridge.elicitations.length, 1, "T3 is not asked again");
+  const agentId = agentIdOf(bridge.updates);
+  assert.deepEqual(
+    requestsFor(agentId)
+      .filter((r) => r.path.endsWith("/reply"))
+      .map((r) => r.body),
+    [
+      { questionId: "ask-1", answer: "no" },
+      { questionId: "ask-1", answer: "no" },
+    ],
+  );
+  assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+});
+
+test("a reply that was applied before its 502 is not lost when the retry gets 409", { timeout: 4_000 }, async (t) => {
+  fake.control.replyAppliedStatuses.push(502);
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  const agentId = agentIdOf(bridge.updates);
+  assert.equal(
+    requestsFor(agentId).filter((r) => r.path.endsWith("/reply")).length,
+    2,
+    "the failed reply is retried and the 409 is accepted",
+  );
+  assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+});
+
+test("a top-level answer retries a 502 on POST /reply and finishes the turn", { timeout: 4_000 }, async (t) => {
+  const bridge = startBridge({ onElicit: () => ({ action: "cancel" }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  assert.deepEqual(await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask before deleting README.md") }), { stopReason: "end_turn" });
+  const agentId = agentIdOf(bridge.updates);
+  fake.control.replyStatuses.push(502);
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("no") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(
+    requestsFor(agentId)
+      .filter((r) => r.path.endsWith("/reply"))
+      .map((r) => r.body),
+    [
+      { questionId: "ask-1", answer: "no" },
+      { questionId: "ask-1", answer: "no" },
+    ],
+  );
+  assert.match(messageText(bridge.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();

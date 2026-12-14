@@ -34,7 +34,7 @@ const loadStream = (name) =>
 /**
  * @typedef {{ method: string, path: string, body: any }} RecordedRequest
  * @typedef {{ port?: number, paceMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
- * @typedef {{ createDelayMs: number }} FakeControl
+ * @typedef {{ createDelayMs: number, getAgentStatuses: number[], replyStatuses: number[], replyAppliedStatuses: number[] }} FakeControl
  */
 
 /** @param {FakeOptions} [options] */
@@ -42,7 +42,7 @@ export async function startFakeBackstage(options = {}) {
   const paceMs = options.paceMs ?? 300;
   const token = options.token ?? "cat_fake";
   /** @type {FakeControl} */
-  const control = { createDelayMs: 0 };
+  const control = { createDelayMs: 0, getAgentStatuses: [], replyStatuses: [], replyAppliedStatuses: [] };
   /** @type {RecordedRequest[]} */
   const requests = [];
   /** @type {Map<string, any>} */
@@ -224,16 +224,25 @@ export async function startFakeBackstage(options = {}) {
     }
     if (!match || !agent) return send(res, 404, { error: "not_found" });
     const action = match[2];
-    if (req.method === "GET" && !action) return send(res, 200, view(agent));
+    if (req.method === "GET" && !action) {
+      const status = control.getAgentStatuses.shift();
+      return status ? send(res, status, { error: "unavailable" }) : send(res, 200, view(agent));
+    }
     if (req.method === "GET" && action === "events") return streamEvents(agent, req, res, url);
     if (req.method === "POST" && action === "reply") {
+      const fail = control.replyStatuses.shift();
+      if (fail) return send(res, fail, { error: "unavailable" });
       const question = agent.openQuestions.find((/** @type {any} */ q) => q.questionId === body?.questionId);
       if (agent.status !== "needs_input" || !question) return send(res, 409, { error: "no_such_open_question" });
       agent.answers.set(question.questionId, String(body.answer));
-      send(res, 202);
-      if (agent.openQuestions.every((/** @type {any} */ q) => agent.answers.has(q.questionId))) {
-        startRun(agent, agent.harness, "reply");
+      const start = agent.openQuestions.every((/** @type {any} */ q) => agent.answers.has(q.questionId));
+      const applied = control.replyAppliedStatuses.shift();
+      if (applied) {
+        if (start) startRun(agent, agent.harness, "reply");
+        return send(res, applied, { error: "unavailable" });
       }
+      send(res, 202);
+      if (start) startRun(agent, agent.harness, "reply");
       return;
     }
     if (req.method === "POST" && action === "messages") {
