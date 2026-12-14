@@ -173,6 +173,117 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("a 502 when posting an answer is retried without asking the question again", { timeout: 5_000 }, async () => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    fake.control.replyFailures = 1;
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Retry the answer") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1, "the question is asked once");
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(
+      requestsFor(agentId).map((r) => [r.path, r.body]),
+      [
+        [`/api/cloud-agents/agents/${agentId}/reply`, { questionId: "ask-1", answer: "no" }],
+        [`/api/cloud-agents/agents/${agentId}/reply`, { questionId: "ask-1", answer: "no" }],
+      ],
+    );
+    assert.match(messageText(bridge.updates), /PR: https:\/\/github.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
+  } finally {
+    fake.control.replyFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("a 502 while fetching an open question is retried and the question still reaches T3", { timeout: 5_000 }, async () => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "yes" } }) });
+  try {
+    const sessionId = await bridge.open();
+    fake.control.getAgentFailures = 1;
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Retry the question") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1);
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(
+      requestsFor(agentId).map((r) => r.body),
+      [{ questionId: "ask-1", answer: "yes" }],
+    );
+  } finally {
+    fake.control.getAgentFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("an answer accepted before its 502 is not lost when the retry conflicts", { timeout: 5_000 }, async () => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    fake.control.replyFailuresAfterAccept = 1;
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Lose the reply response") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.equal(bridge.elicitations.length, 1);
+    const agentId = agentIdOf(bridge.updates);
+    assert.equal(
+      requestsFor(agentId).filter((r) => r.path.endsWith("/reply")).length,
+      2,
+      "the retry gets a conflict and checks the agent",
+    );
+    assert.match(messageText(bridge.updates), /Cloud agent ag_\d+ succeeded\./);
+  } finally {
+    fake.control.replyFailuresAfterAccept = 0;
+    await bridge.stop();
+  }
+});
+
+test("a 502 when a prompt answers an open question is retried", { timeout: 5_000 }, async () => {
+  const bridge = startBridge({ onElicit: () => ({ action: "cancel" }) });
+  try {
+    const sessionId = await bridge.open();
+    await bridge.request("session/prompt", { sessionId, prompt: prompt("Dismiss the form") });
+    const agentId = agentIdOf(bridge.updates);
+    fake.control.replyFailures = 1;
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Answer by prompt") });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    assert.deepEqual(
+      requestsFor(agentId).map((r) => r.body),
+      [
+        { questionId: "ask-1", answer: "Dismiss the form" },
+        { questionId: "ask-1", answer: "Answer by prompt" },
+      ],
+    );
+  } finally {
+    fake.control.replyFailures = 0;
+    await bridge.stop();
+  }
+});
+
+test("Stop during a reply retry cancels without a late reply", { timeout: 5_000 }, async () => {
+  const bridge = startBridge({ onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }) });
+  try {
+    const sessionId = await bridge.open();
+    fake.control.replyFailures = 5;
+    const turn = bridge.request("session/prompt", { sessionId, prompt: prompt("Stop during retry") });
+    /** @type {string} */
+    let agentId = "";
+    await bridge.until(() => {
+      agentId = agentIdOf(bridge.updates);
+      return Boolean(agentId) && requestsFor(agentId).some((r) => r.path.endsWith("/reply"));
+    });
+    bridge.notify("session/cancel", { sessionId });
+    assert.deepEqual(await turn, { stopReason: "cancelled" });
+    await bridge.until(() => requestsFor(agentId).some((r) => r.path.endsWith("/stop")));
+    assert.equal(
+      requestsFor(agentId).filter((r) => r.path.endsWith("/reply")).length,
+      1,
+      "the answer is not retried after Stop",
+    );
+  } finally {
+    fake.control.replyFailures = 0;
+    await bridge.stop();
+  }
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
