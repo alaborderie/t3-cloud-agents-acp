@@ -7,9 +7,9 @@ import * as path from "node:path";
 
 /**
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
- * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
- * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
- * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
+ * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, maxCostUsd: number | null, stateDir: string }} Config
+ * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string, budgetUsd?: number }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, maxCostUsd?: number | null, stateDir?: string }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -21,6 +21,14 @@ export const TIER_MODELS = [
 
 /** @param {string} file */
 const readTrimmed = (file) => fs.readFileSync(file, "utf8").trim();
+
+/** @param {string} source @param {unknown} usd @returns {number} */
+function validBudget(source, usd) {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0) {
+    throw new Error(`Invalid ${source}: a budget is a positive number of US dollars, such as 2.50`);
+  }
+  return usd;
+}
 
 /**
  * Reads `--config <file>`, else $CLOUD_AGENT_ACP_CONFIG, else ~/.config/cloud-agent-acp/config.json.
@@ -50,6 +58,7 @@ export function loadConfig(argv, env) {
     defaultModel,
     repo: raw.repo ?? null,
     base: raw.base ?? null,
+    maxCostUsd: raw.maxCostUsd == null ? null : validBudget(`maxCostUsd in ${file} ${JSON.stringify(raw.maxCostUsd)}`, raw.maxCostUsd),
     stateDir:
       raw.stateDir ??
       path.join(env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"), "cloud-agent-acp"),
@@ -75,7 +84,8 @@ export function userRequest(blocks) {
 }
 
 /**
- * Leading `repo:`, `base:` and `branch:` lines override the defaults and are removed.
+ * Leading `repo:`, `base:`, `branch:` and `budget:` lines override the defaults and are removed.
+ * An invalid budget throws: sent on as prompt text, it would mean unlimited spend.
  * @param {string} text @returns {Brief}
  */
 export function parseBrief(text) {
@@ -84,6 +94,11 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
+    if (/^budget:/i.test(lines[index])) {
+      const value = lines[index].slice("budget:".length).trim();
+      brief.budgetUsd = validBudget(`budget in the brief ${JSON.stringify(value)}`, Number(value));
+      continue;
+    }
     const header = lines[index].match(/^(repo|base|branch):\s*(\S+)\s*$/i);
     if (!header) break;
     brief[/** @type {"repo" | "base" | "branch"} */ (header[1].toLowerCase())] = header[2];
