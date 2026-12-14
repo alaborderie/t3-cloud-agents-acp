@@ -78,10 +78,10 @@ async function startFakeT3Mcp() {
 
 /**
  * A minimal ACP client. `onElicit` answers elicitation/create requests.
- * @param {{ onElicit?: (params: any) => any }} [options]
+ * @param {{ onElicit?: (params: any) => any, configFile?: string }} [options]
  */
 function startBridge(options = {}) {
-  const child = spawn(process.execPath, [MAIN, "--config", configFile], { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [MAIN, "--config", options.configFile ?? configFile], { stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (chunk) => (stderr += chunk));
   /** @type {any[]} */
@@ -257,6 +257,93 @@ test("a follow-up message on a finished agent goes to /messages", async () => {
   const finals = bridge.updates.filter((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.startsWith("Cloud agent"));
   assert.equal(finals.length, 2, "each turn ends with its own final message");
   await bridge.stop();
+});
+
+/** @param {string} name @param {Record<string, unknown>} [extra] */
+function budgetConfig(name, extra = {}) {
+  const file = path.join(tmp, `${name}-config.json`);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      backstageUrl: fake.url,
+      tokenFile: path.join(tmp, "token"),
+      stateDir: path.join(tmp, `${name}-state`),
+      ...extra,
+    }),
+  );
+  return file;
+}
+
+test("a maxCostUsd config budget stops an agent that goes over it and the final message gives both amounts", async () => {
+  const bridge = startBridge({ configFile: budgetConfig("budget-config", { maxCostUsd: 0.1 }) });
+  try {
+    const sessionId = await bridge.open();
+    await bridge.request("session/set_model", { sessionId, modelId: "opus" });
+    const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nConfig budget probe") });
+    assert.deepEqual(result, { stopReason: "cancelled" });
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(requestsFor(agentId).map((r) => r.path), [`/api/cloud-agents/agents/${agentId}/stop`]);
+    assert.match(messageText(bridge.updates), /Budget: stopped at \$0\.14, over the \$0\.10 budget\./);
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test("a brief budget line wins over maxCostUsd and is removed from the prompt", async () => {
+  const highConfig = startBridge({ configFile: budgetConfig("brief-high", { maxCostUsd: 0.01 }) });
+  try {
+    const sessionId = await highConfig.open();
+    await highConfig.request("session/set_model", { sessionId, modelId: "opus" });
+    const result = await highConfig.request("session/prompt", {
+      sessionId,
+      prompt: prompt("budget: 1\nscenario: success\nBrief budget probe"),
+    });
+    assert.deepEqual(result, { stopReason: "end_turn" });
+    const create = fake.requests.find((r) => r.method === "POST" && r.path === "/api/cloud-agents/agents" && r.body.prompt === "scenario: success\nBrief budget probe");
+    assert.ok(create, "the budget line is removed from the prompt");
+    assert.doesNotMatch(messageText(highConfig.updates), /Budget: stopped/);
+  } finally {
+    await highConfig.stop();
+  }
+
+  const lowConfig = startBridge({ configFile: budgetConfig("brief-low", { maxCostUsd: 100 }) });
+  try {
+    const sessionId = await lowConfig.open();
+    await lowConfig.request("session/set_model", { sessionId, modelId: "opus" });
+    const result = await lowConfig.request("session/prompt", {
+      sessionId,
+      prompt: prompt("budget: 0.10\nscenario: success\nBrief low budget probe"),
+    });
+    assert.deepEqual(result, { stopReason: "cancelled" });
+    const agentId = agentIdOf(lowConfig.updates);
+    assert.deepEqual(requestsFor(agentId).map((r) => r.path), [`/api/cloud-agents/agents/${agentId}/stop`]);
+    assert.match(messageText(lowConfig.updates), /Budget: stopped at \$0\.14, over the \$0\.10 budget\./);
+  } finally {
+    await lowConfig.stop();
+  }
+});
+
+test("a budget covers follow-up messages through the agent's running cost", async () => {
+  const bridge = startBridge({ configFile: budgetConfig("follow-up-budget", { maxCostUsd: 0.2 }) });
+  try {
+    const sessionId = await bridge.open();
+    await bridge.request("session/set_model", { sessionId, modelId: "opus" });
+    const first = await bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nFirst follow-up budget probe") });
+    assert.deepEqual(first, { stopReason: "end_turn" });
+    const agentId = agentIdOf(bridge.updates);
+    assert.deepEqual(requestsFor(agentId), []);
+    assert.doesNotMatch(messageText(bridge.updates), /Budget: stopped/);
+
+    const second = await bridge.request("session/prompt", { sessionId, prompt: prompt("Second follow-up budget probe") });
+    assert.deepEqual(second, { stopReason: "cancelled" });
+    assert.deepEqual(requestsFor(agentId).map((r) => r.path), [
+      `/api/cloud-agents/agents/${agentId}/messages`,
+      `/api/cloud-agents/agents/${agentId}/stop`,
+    ]);
+    assert.match(messageText(bridge.updates), /Budget: stopped at \$0\.29, over the \$0\.20 budget\./);
+  } finally {
+    await bridge.stop();
+  }
 });
 
 test("the brief's repo and model lines win over the folder and the default tier", async () => {

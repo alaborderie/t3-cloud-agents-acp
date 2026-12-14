@@ -17,6 +17,7 @@
 | `models` | none | `[]` | Extra models: `{id, name, harness, model, effort?}`. |
 | `repo` | none | the folder's `origin` | `owner/name` for every new agent. |
 | `base` | none | the `origin` default branch, else `main` | Base branch for every new agent. |
+| `maxCostUsd` | none | none | USD budget for every new agent. When its running cost goes over the budget, the bridge stops the cloud agent. |
 | `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id and last event seq are kept. |
 
 The bridge fails to start without a URL or a token. The token appears only in the `Authorization: Bearer` header.
@@ -32,7 +33,11 @@ The bridge fails to start without a URL or a token. The token appears only in th
 
 ## Brief
 
-The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`. Leading lines `repo: owner/name`, `base: <branch>`, and `branch: <branch>` set those `POST /agents` fields. The bridge removes those lines from the prompt. The `title` is the prompt's first line, cut to 80 characters. The `parent` is `{"source": "t3", "label": <ACP session id>}`.
+The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`. Leading lines `repo: owner/name`, `base: <branch>`, and `branch: <branch>` set those `POST /agents` fields. A leading `budget: <usd>` line sets the USD budget for that agent and wins over the config's `maxCostUsd`. The bridge removes those lines from the prompt. The `title` is the prompt's first line, cut to 80 characters. The `parent` is `{"source": "t3", "label": <ACP session id>}`.
+
+## Cost budget
+
+The budget is the config's `maxCostUsd`, or the brief's `budget:` line when both are set. No budget applies by default. It covers the agent's whole life, including follow-up messages, and is checked against the running cost in the `usage` events. When that cost goes over the budget, the bridge calls `POST /agents/:id/stop`. The final message then has the line `Budget: stopped at $<cost>, over the $<budget> budget.` with the running cost and the budget, each to two decimal places.
 
 ## ACP to Backstage
 
