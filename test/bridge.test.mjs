@@ -242,6 +242,8 @@ test("after a restart, session/load resumes the stream without repeating items",
   assert.match(messageText(second.updates), /PR: https:\/\/github\.com\/alaborderie\/cloud-agent-runner-sandbox\/pull\/3$/);
   const agentId = agentIdOf(first.updates);
   assert.equal(fake.requests.filter((r) => r.method === "POST" && r.path === "/api/cloud-agents/agents" && r.body.prompt === "scenario: success\nRestart me").length, 1, "one agent");
+  const sessionFile = JSON.parse(fs.readFileSync(path.join(tmp, "state", "sessions", `${sessionId}.json`), "utf8"));
+  assert.equal(sessionFile.agentId, agentId, "the session file keeps the key earlier bridge versions wrote");
   assert.deepEqual(requestsFor(agentId), [], "the restart sends nothing to the agent");
   assert.deepEqual(t3.calls.map((c) => [c.name, c.arguments]), [["link_pull_request", { url: PR_URL }]], "session/load's MCP server links the PR");
 });
