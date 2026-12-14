@@ -65,7 +65,7 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
-The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
+The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message. A leading `budget:` line sets the agent's budget.
 
 T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
@@ -86,6 +86,7 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 ```
 
 - **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
+- **Budget.** A header line `budget: 2.50` stops this agent when its cost goes over $2.50, follow-up messages included. It wins over `maxCostUsd` in the config file, which sets a budget for every new agent. There is no budget by default. Codex (`sol`) reports no cost, and Claude Code (`opus`) reports it only at the end of a run. See [the limits](docs/reference.md#budget).
 - **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.

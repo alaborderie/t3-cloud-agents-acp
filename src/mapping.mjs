@@ -224,12 +224,29 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
 /**
+ * Whether a running cost is over the budget. The margin absorbs the float error of summed costs.
+ * @param {number} costUsd @param {number | null} maxCostUsd @returns {maxCostUsd is number}
+ */
+export const isOverBudget = (costUsd, maxCostUsd) => maxCostUsd !== null && costUsd - maxCostUsd > 1e-9;
+
+/**
+ * Amounts have two decimals, and more only when two would misstate the budget or hide the overrun.
+ * @param {number} costUsd @param {number} maxCostUsd
+ */
+export function budgetLine(costUsd, maxCostUsd) {
+  let digits = 2;
+  while (digits < 10 && (Number(maxCostUsd.toFixed(digits)) !== maxCostUsd || costUsd.toFixed(digits) === maxCostUsd.toFixed(digits))) digits++;
+  return `Budget: stopped at $${costUsd.toFixed(digits)}, over the $${maxCostUsd.toFixed(digits)} budget.`;
+}
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget] the budget line, when the bridge stopped the agent over its budget
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +254,6 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget) lines.push(budget);
   return message(lines.join("\n"));
 }
