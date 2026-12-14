@@ -139,8 +139,12 @@ function scriptedBridge(options) {
   return { bridge, acp, updates, elicitations, stateDir };
 }
 
-/** A bridge over HTTP, using the real Backstage client. @param {string} url */
-function httpBridge(url) {
+/**
+ * A bridge over HTTP, using the real Backstage client.
+ * @param {string} url
+ * @param {(params: any) => any} [onElicit]
+ */
+function httpBridge(url, onElicit = () => ({ action: "cancel" })) {
   /** @type {any[]} */
   const updates = [];
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-audit-"));
@@ -161,7 +165,7 @@ function httpBridge(url) {
     },
     /** @param {string} method @param {any} params */
     request(method, params) {
-      if (method === "elicitation/create") return Promise.resolve({ action: "cancel" });
+      if (method === "elicitation/create") return Promise.resolve(onElicit(params));
       throw new Error(`unexpected ACP request ${method}`);
     },
   };
@@ -364,6 +368,114 @@ test("a 5xx and a dropped socket mid-follow are retried, and the turn then finis
   const text = messageText(updates);
   assert.equal(text.match(/Recovered/g)?.length, 1);
   assert.match(text, /Cloud agent ag_audit succeeded\./);
+});
+
+test("a Backstage restart during a question retries the status fetch and the same answer, then finishes the turn", async (t) => {
+  let status = "queued";
+  let getAgentCalls = 0;
+  let replyCalls = 0;
+  let streams = 0;
+  /** @type {Array<{ questionId?: string, answer?: string }>} */
+  const answers = [];
+  const api = await startApi((req, res, url, body) => {
+    if (req.method === "POST" && url.pathname === `${API}/agents`) return send(res, 201, agentView({ status }));
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}`) {
+      getAgentCalls += 1;
+      if (getAgentCalls === 1) return send(res, 502, backstageError("BadGateway", "upstream restarting", 502));
+      return send(res, 200, agentView({ status, ...(status === "needs_input" ? { openQuestions: [{ questionId: "ask-1", runId: "run-1", question: "Continue?", options: ["yes", "no"] }] } : {}) }));
+    }
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}/events`) {
+      streams += 1;
+      res.writeHead(200, SSE_HEADERS);
+      res.write(": connected\n\n");
+      if (streams === 1) {
+        status = "needs_input";
+        res.write(sse(env(1, "run-1", { type: "agent.status", status: "needs_input" })));
+        return res.end();
+      }
+      if (status === "running") {
+        res.write(sse(env(2, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" })));
+        res.write(sse(env(3, "run-2", { type: "assistant.message", text: "Continued.", parent_call_id: null })));
+        status = "succeeded";
+        res.write(sse(env(4, "run-2", { type: "agent.status", status: "succeeded" })));
+      }
+      return res.end();
+    }
+    if (req.method === "POST" && url.pathname === `${API}/agents/${AGENT}/reply`) {
+      replyCalls += 1;
+      answers.push(body);
+      if (replyCalls === 1) return send(res, 502, backstageError("BadGateway", "upstream restarting", 502));
+      status = "running";
+      return send(res, 202, agentView({ status }));
+    }
+    send(res, 404, backstageError("NotFoundError", "no route", 404));
+  });
+  t.after(api.close);
+
+  const { bridge, updates, stateDir } = httpBridge(api.url, (params) => ({ action: "accept", content: { [Object.keys(params.requestedSchema.properties)[0]]: "yes" } }));
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask me") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(getAgentCalls, 5, "the failed status fetch and reply are checked, then read again between runs and to finish");
+  assert.equal(replyCalls, 2, "the failed reply is retried");
+  assert.deepEqual(answers, [
+    { questionId: "ask-1", answer: "yes" },
+    { questionId: "ask-1", answer: "yes" },
+  ]);
+  assert.equal(messageText(updates).match(/Continued\./g)?.length, 1);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("a reply accepted before its 502 is not sent again after Backstage shows the run advanced", async (t) => {
+  let status = "queued";
+  let replies = 0;
+  let accepted = 0;
+  let streams = 0;
+  const api = await startApi((req, res, url) => {
+    if (req.method === "POST" && url.pathname === `${API}/agents`) return send(res, 201, agentView({ status }));
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}`) {
+      return send(res, 200, agentView({ status, ...(status === "needs_input" ? { openQuestions: [{ questionId: "ask-1", runId: "run-1", question: "Continue?", options: ["yes", "no"] }] } : {}) }));
+    }
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}/events`) {
+      streams += 1;
+      res.writeHead(200, SSE_HEADERS);
+      res.write(": connected\n\n");
+      if (streams === 1) {
+        status = "needs_input";
+        res.write(sse(env(1, "run-1", { type: "agent.status", status: "needs_input" })));
+        return res.end();
+      }
+      if (status === "running") {
+        res.write(sse(env(2, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" })));
+        res.write(sse(env(3, "run-2", { type: "assistant.message", text: "Recovered.", parent_call_id: null })));
+        status = "succeeded";
+        res.write(sse(env(4, "run-2", { type: "agent.status", status: "succeeded" })));
+      }
+      return res.end();
+    }
+    if (req.method === "POST" && url.pathname === `${API}/agents/${AGENT}/reply`) {
+      replies += 1;
+      if (status !== "needs_input") return send(res, 409, { error: "no_such_open_question" });
+      status = "running";
+      accepted += 1;
+      return send(res, 502, backstageError("BadGateway", "upstream closed the reply", 502));
+    }
+    send(res, 404, backstageError("NotFoundError", "no route", 404));
+  });
+  t.after(api.close);
+
+  const { bridge, updates, stateDir } = httpBridge(api.url, (params) => ({ action: "accept", content: { [Object.keys(params.requestedSchema.properties)[0]]: "yes" } }));
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask me") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(replies, 1, "the answer is not sent again");
+  assert.equal(accepted, 1, "the answer is applied once");
+  assert.equal(messageText(updates).match(/Recovered\./g)?.length, 1);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
 });
 
 // ---------------------------------------------------------------------------
