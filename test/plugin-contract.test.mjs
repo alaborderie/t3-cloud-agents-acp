@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -525,6 +525,47 @@ test("needs_input with two open questions asks both and posts both answers befor
   );
   assert.equal(openedAfterReplies, 2, "the next run is followed only after both answers, as the plugin waits for a complete set");
   assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("an answer typed as a message survives a 502, and is not posted again to a later run that reuses the question id", async (t) => {
+  // The plugin keys questions by run and id, and each run numbers its own from ask-1.
+  const question = (/** @type {string} */ runId) => ({ questionId: "ask-1", runId, question: `Question of ${runId}?`, options: [] });
+  const down = () => new BackstageError("POST", "/reply", 502, "Bad Gateway");
+  /** @type {string[]} */
+  const answers = [];
+  let posts = 0;
+  let run = "run-1";
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: [question("run-1")] }),
+    getAgent: async () => (run === "done" ? agentView({ status: "succeeded" }) : agentView({ status: "needs_input", openQuestions: [question(run)] })),
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      if (++posts === 1) throw down();
+      answers.push(`${run}: ${answer}`);
+      if (run === "run-2") return void (run = "done");
+      // Backstage takes the answer, but its 202 is lost; run-2 asks before the bridge reads again.
+      run = "run-2";
+      throw down();
+    },
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after) {
+      if (after < 2) {
+        yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+        yield env(2, "run-2", { type: "agent.status", status: "needs_input" });
+      }
+      yield env(3, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, elicitations, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => (elicitations.length === 1 ? { action: "cancel" } : { action: "accept", content: { "ask-1": "second" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask") });
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("first") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.deepEqual(answers, ["run-1: first", "run-2: second"], "each run gets its own answer, once");
+  assert.deepEqual(elicitations.map((e) => e.message), ["Question of run-1?", "Question of run-2?"]);
 });
 
 // ---------------------------------------------------------------------------
