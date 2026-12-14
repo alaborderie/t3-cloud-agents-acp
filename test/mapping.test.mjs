@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { test } from "node:test";
 
-import { finalSummary, initialStreamState, step } from "../src/mapping.mjs";
+import { initialStreamState, step } from "../src/mapping.mjs";
 
 const STREAMS = ["claude", "codex", "opencode", "opencode-needs-input", "opencode-cancelled"];
 
@@ -114,20 +114,4 @@ test("envelopes at or below the last seen seq produce nothing", () => {
   const fresh = run(list.slice(10), state);
   assert.deepEqual(replay.updates, fresh.updates);
   assert.equal(replay.state.lastSeq, list.at(-1)?.seq);
-});
-
-test("the final message carries the status, branch and PR URL", () => {
-  const { state } = run(envelopes("opencode"));
-  const summary = /** @type {any} */ (finalSummary({ id: "ag_1", status: "succeeded", prUrl: null }, state.lastRun));
-  assert.equal(summary.sessionUpdate, "agent_message_chunk");
-  assert.equal(
-    summary.content.text,
-    "Cloud agent ag_1 succeeded.\nBranch: test/opencode-20261104-132736\nPR: https://github.com/alaborderie/cloud-agent-runner-sandbox/pull/3",
-  );
-});
-
-test("a cancelled run's final message gives the error", () => {
-  const { state } = run(envelopes("opencode-cancelled"));
-  const summary = /** @type {any} */ (finalSummary({ id: "ag_2", status: "stopped" }, state.lastRun));
-  assert.match(summary.content.text, /^Cloud agent ag_2 stopped\.\nBranch: test\/opencode-20261104-133323\nPR: none\nError: /);
 });

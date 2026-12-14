@@ -7,7 +7,8 @@ import * as path from "node:path";
 import { RpcError, acpNotification, acpRequest, isRecord } from "./acp.mjs";
 import { BackstageError } from "./backstage.mjs";
 import { parseBrief, resolveTarget, userRequest } from "./config.mjs";
-import { TERMINAL_STATUSES, errorOf, finalSummary, initialStreamState, prUrlOf, step } from "./mapping.mjs";
+import { TERMINAL_STATUSES, initialStreamState, step } from "./mapping.mjs";
+import { errorOf, finalSummary, prUrlOf } from "./summary.mjs";
 import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
 
 /**
