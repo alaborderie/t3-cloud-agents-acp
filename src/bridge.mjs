@@ -35,8 +35,16 @@ class Cancelled extends Error {}
 /** @param {number} ms @param {AbortSignal} signal */
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => (clearTimeout(timer), resolve(undefined)), { once: true });
+    if (signal.aborted) return resolve(undefined);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(undefined);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(undefined);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 
 /** @template T @param {Promise<T>} promise @param {AbortSignal} signal @returns {Promise<T>} */
@@ -46,6 +54,29 @@ const unlessAborted = (promise, signal) =>
     signal.addEventListener("abort", () => reject(new Cancelled()), { once: true });
     promise.then(resolve, reject);
   });
+
+/** @param {unknown} error */
+const isPermanent = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
+
+/**
+ * Retries a Backstage call across a restart until it succeeds or the turn is cancelled.
+ * A 4xx response is final.
+ * @template T @param {() => Promise<T>} call @param {AbortSignal} signal @returns {Promise<T>}
+ */
+async function retryTransient(call, signal) {
+  for (;;) {
+    if (signal.aborted) throw new Cancelled();
+    try {
+      const result = await call();
+      if (signal.aborted) throw new Cancelled();
+      return result;
+    } catch (error) {
+      if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+      if (isPermanent(error)) throw error;
+    }
+    await sleep(RECONNECT_MS, signal);
+  }
+}
 
 /** @param {string} stateDir */
 function sessionStore(stateDir) {
@@ -99,11 +130,41 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
+   * Posts one answer. If a failed response hid an accepted answer, the question is gone on the
+   * next check, so a retry never sends the old answer to a new run's question with the same id.
+   * @param {string} agentId @param {import("./backstage.mjs").OpenQuestion} question @param {string} answer @param {AbortSignal} signal
+   */
+  async function postReply(agentId, question, answer, signal) {
+    const stillOpen = async () => {
+      const agent = await retryTransient(() => client.getAgent(agentId, signal), signal);
+      return (agent.openQuestions ?? []).some((q) => q.questionId === question.questionId && q.runId === question.runId);
+    };
+    for (;;) {
+      if (signal.aborted) throw new Cancelled();
+      if (!(await stillOpen())) return;
+      try {
+        await client.reply(agentId, question.questionId, answer, signal);
+        if (signal.aborted) throw new Cancelled();
+        return;
+      } catch (error) {
+        if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        const conflict = error instanceof BackstageError && error.status === 409;
+        if (isPermanent(error) && !conflict) throw error;
+        if (conflict) {
+          if (!(await stillOpen())) return;
+          throw error;
+        }
+      }
+      await sleep(RECONNECT_MS, signal);
+    }
+  }
+
+  /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await retryTransient(() => client.getAgent(agentId, signal), signal);
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
@@ -133,7 +194,7 @@ export function createBridge({ config, client, acp }) {
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
+        await postReply(agentId, q, String(answer), signal);
       }
     }
     return "answered";
@@ -167,10 +228,10 @@ export function createBridge({ config, client, acp }) {
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
-            return finish(session, await client.getAgent(agentId));
+            return finish(session, await retryTransient(() => client.getAgent(agentId, signal), signal));
           }
         }
-        const latest = await client.getAgent(agentId);
+        const latest = await retryTransient(() => client.getAgent(agentId, signal), signal);
         if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
           if (tailRead) return finish(session, latest);
           tailRead = true;
@@ -178,7 +239,7 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
-        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+        if (isPermanent(error)) throw error;
         if (++failures > MAX_STREAM_FAILURES) throw error;
       }
       if (signal.aborted) throw new Cancelled();
@@ -243,10 +304,10 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await retryTransient(() => client.getAgent(/** @type {string} */ (session.agentId), signal), signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      for (const q of agent.openQuestions ?? []) await postReply(agent.id, q, text, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {

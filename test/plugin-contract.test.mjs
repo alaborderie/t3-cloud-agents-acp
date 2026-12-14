@@ -139,8 +139,8 @@ function scriptedBridge(options) {
   return { bridge, acp, updates, elicitations, stateDir };
 }
 
-/** A bridge over HTTP, using the real Backstage client. @param {string} url */
-function httpBridge(url) {
+/** A bridge over HTTP, using the real Backstage client. @param {string} url @param {(params: any) => any} [onElicit] */
+function httpBridge(url, onElicit = () => ({ action: "cancel" })) {
   /** @type {any[]} */
   const updates = [];
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-audit-"));
@@ -161,7 +161,7 @@ function httpBridge(url) {
     },
     /** @param {string} method @param {any} params */
     request(method, params) {
-      if (method === "elicitation/create") return Promise.resolve({ action: "cancel" });
+      if (method === "elicitation/create") return Promise.resolve(onElicit(params));
       throw new Error(`unexpected ACP request ${method}`);
     },
   };
@@ -175,6 +175,42 @@ const messageText = (updates) =>
 
 /** @param {string} stateDir */
 const removeState = (stateDir) => fs.rmSync(stateDir, { recursive: true, force: true });
+
+test("Stop aborts an in-flight reply request", { timeout: 5_000 }, async (t) => {
+  let replySeen = () => {};
+  const replyStarted = new Promise((resolve) => {
+    replySeen = () => resolve(undefined);
+  });
+  let stopSeen = () => {};
+  const stopped = new Promise((resolve) => {
+    stopSeen = () => resolve(undefined);
+  });
+  const question = { questionId: "ask-1", runId: "run-1", question: "Proceed?", options: ["yes", "no"] };
+  const api = await startApi((req, res, url) => {
+    if (req.method === "POST" && url.pathname === `${API}/agents`) return send(res, 201, agentView({ id: AGENT, status: "needs_input", openQuestions: [question] }));
+    if (req.method === "GET" && url.pathname === `${API}/agents/${AGENT}`) return send(res, 200, agentView({ status: "needs_input", openQuestions: [question] }));
+    if (req.method === "POST" && url.pathname.endsWith("/reply")) {
+      replySeen();
+      req.on("close", () => res.destroy());
+      return;
+    }
+    if (req.method === "POST" && url.pathname.endsWith("/stop")) {
+      send(res, 202, undefined);
+      stopSeen();
+      return;
+    }
+    send(res, 404, backstageError("NotFoundError", "no route", 404));
+  });
+  t.after(api.close);
+  const { bridge, stateDir } = httpBridge(api.url, () => ({ action: "accept", content: { "ask-1": "no" } }));
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const turn = bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask first") });
+  await replyStarted;
+  bridge.onNotification("session/cancel", { sessionId });
+  assert.deepEqual(await turn, { stopReason: "cancelled" });
+  await stopped;
+});
 
 // ---------------------------------------------------------------------------
 // 2. SSE framing and reconnect, against a local server that copies the plugin.
