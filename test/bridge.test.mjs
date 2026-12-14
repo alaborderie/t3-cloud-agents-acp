@@ -259,6 +259,21 @@ test("a follow-up message on a finished agent goes to /messages", async () => {
   await bridge.stop();
 });
 
+test("a follow-up after Stop follows the new run to its end", async (t) => {
+  const bridge = startBridge();
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const turn = bridge.request("session/prompt", { sessionId, prompt: prompt("scenario: success\nWrite hello") });
+  await bridge.until(() => bridge.updates.some((u) => u.sessionUpdate === "tool_call"));
+  bridge.notify("session/cancel", { sessionId });
+  assert.deepEqual(await turn, { stopReason: "cancelled" });
+  const agentId = agentIdOf(bridge.updates);
+  await bridge.until(() => requestsFor(agentId).length > 0);
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Try again") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.match(messageText(bridge.updates), new RegExp(`Cloud agent ${agentId} succeeded\\.\\n.*\\nPR: ${PR_URL}$`));
+});
+
 test("the brief's repo and model lines win over the folder and the default tier", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
