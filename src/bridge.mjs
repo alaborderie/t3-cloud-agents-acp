@@ -32,11 +32,24 @@ const MAX_STREAM_FAILURES = 30;
 
 class Cancelled extends Error {}
 
+class AskError extends Error {
+  /** @param {unknown} cause */
+  constructor(cause) {
+    super(cause instanceof Error ? cause.message : "Question failed", { cause });
+  }
+}
+
 /** @param {number} ms @param {AbortSignal} signal */
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => (clearTimeout(timer), resolve(undefined)), { once: true });
+    if (signal.aborted) return resolve(undefined);
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve(undefined);
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
   });
 
 /** @template T @param {Promise<T>} promise @param {AbortSignal} signal @returns {Promise<T>} */
@@ -46,6 +59,26 @@ const unlessAborted = (promise, signal) =>
     signal.addEventListener("abort", () => reject(new Cancelled()), { once: true });
     promise.then(resolve, reject);
   });
+
+/** @template T @param {AbortSignal} signal @param {() => Promise<T>} action @returns {Promise<T>} */
+async function retry(signal, action) {
+  let failures = 0;
+  for (;;) {
+    if (signal.aborted) throw new Cancelled();
+    try {
+      const result = await action();
+      if (signal.aborted) throw new Cancelled();
+      return result;
+    } catch (error) {
+      if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+      if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+      if (++failures > MAX_STREAM_FAILURES) throw error;
+    }
+    if (signal.aborted) throw new Cancelled();
+    await sleep(RECONNECT_MS, signal);
+    if (signal.aborted) throw new Cancelled();
+  }
+}
 
 /** @param {string} stateDir */
 function sessionStore(stateDir) {
@@ -98,12 +131,31 @@ export function createBridge({ config, client, acp }) {
     return { harness: choice.harness, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) };
   }
 
+  /** @param {string} agentId @param {string} questionId @returns {Promise<boolean>} */
+  async function questionClosed(agentId, questionId) {
+    const agent = await client.getAgent(agentId);
+    return agent.status !== "needs_input" || !(agent.openQuestions ?? []).some((q) => q.questionId === questionId);
+  }
+
+  /** @param {string} agentId @param {string} questionId @param {string} answer @param {AbortSignal} signal */
+  async function replyAnswer(agentId, questionId, answer, signal) {
+    let attempts = 0;
+    await retry(signal, async () => {
+      attempts++;
+      try {
+        await client.reply(agentId, questionId, answer);
+      } catch (error) {
+        if (attempts > 1 && error instanceof BackstageError && error.status === 409 && (await questionClosed(agentId, questionId))) return;
+        throw error;
+      }
+    });
+  }
+
   /**
-   * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await retry(signal, () => client.getAgent(agentId));
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
@@ -133,10 +185,20 @@ export function createBridge({ config, client, acp }) {
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
+        await replyAnswer(agentId, q.questionId, String(answer), signal);
       }
     }
     return "answered";
+  }
+
+  /** @param {Session} session @param {string} agentId @param {AbortSignal} signal @returns {Promise<"answered" | "dismissed">} */
+  async function askForFollow(session, agentId, signal) {
+    try {
+      return await ask(session, agentId, signal);
+    } catch (error) {
+      if (error instanceof Cancelled) throw error;
+      throw new AskError(error);
+    }
   }
 
   /**
@@ -164,7 +226,7 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
-            if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+            if ((await askForFollow(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
@@ -178,6 +240,7 @@ export function createBridge({ config, client, acp }) {
         }
       } catch (error) {
         if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        if (error instanceof AskError) throw error.cause;
         if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
         if (++failures > MAX_STREAM_FAILURES) throw error;
       }
@@ -243,10 +306,11 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agentId = session.agentId;
+    const agent = await retry(signal, () => client.getAgent(agentId));
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      for (const q of agent.openQuestions ?? []) await replyAnswer(agent.id, q.questionId, text, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {

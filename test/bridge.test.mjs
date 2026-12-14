@@ -248,7 +248,7 @@ test("a 502 when a prompt answers an open question is retried", { timeout: 5_000
     assert.deepEqual(
       requestsFor(agentId).map((r) => r.body),
       [
-        { questionId: "ask-1", answer: "Dismiss the form" },
+        { questionId: "ask-1", answer: "Answer by prompt" },
         { questionId: "ask-1", answer: "Answer by prompt" },
       ],
     );
