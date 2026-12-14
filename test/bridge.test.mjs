@@ -225,6 +225,10 @@ test("after a restart, session/load resumes the stream without repeating items",
   first.child.kill("SIGKILL");
   await new Promise((resolve) => first.child.once("exit", resolve));
 
+  const sessionFile = path.join(tmp, "state", "sessions", `${encodeURIComponent(sessionId)}.json`);
+  const saved = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+  fs.writeFileSync(sessionFile, JSON.stringify({ ...saved, agentId: saved.cloudAgentId, cloudAgentId: undefined }));
+
   const t3 = await startFakeT3Mcp();
   t.after(t3.close);
   const second = startBridge();
