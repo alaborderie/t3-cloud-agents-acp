@@ -34,7 +34,7 @@ const loadStream = (name) =>
 /**
  * @typedef {{ method: string, path: string, body: any }} RecordedRequest
  * @typedef {{ port?: number, paceMs?: number, token?: string, onRequest?: (request: RecordedRequest) => void }} FakeOptions
- * @typedef {{ createDelayMs: number }} FakeControl
+ * @typedef {{ createDelayMs: number, down: boolean }} FakeControl `down`: every request gets a 502, as from the proxy during a deploy
  */
 
 /** @param {FakeOptions} [options] */
@@ -42,7 +42,7 @@ export async function startFakeBackstage(options = {}) {
   const paceMs = options.paceMs ?? 300;
   const token = options.token ?? "cat_fake";
   /** @type {FakeControl} */
-  const control = { createDelayMs: 0 };
+  const control = { createDelayMs: 0, down: false };
   /** @type {RecordedRequest[]} */
   const requests = [];
   /** @type {Map<string, any>} */
@@ -205,6 +205,7 @@ export async function startFakeBackstage(options = {}) {
     const recorded = { method: req.method ?? "GET", path: url.pathname + url.search, body: body ?? null };
     requests.push(recorded);
     options.onRequest?.(recorded);
+    if (control.down) return send(res, 502, { error: "bad_gateway" });
     if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "unauthorized" });
 
     const route = url.pathname.replace(/^\/api\/cloud-agents/, "");
@@ -268,6 +269,12 @@ export async function startFakeBackstage(options = {}) {
     token,
     requests,
     control,
+    /** Cuts every event stream and answers 502 for `ms`, as a Backstage deploy does. @param {number} ms */
+    restart(ms) {
+      control.down = true;
+      for (const agent of agents.values()) for (const close of agent.closers) close();
+      setTimeout(() => (control.down = false), ms);
+    },
     close: () =>
       new Promise((resolve) => {
         for (const agent of agents.values()) {

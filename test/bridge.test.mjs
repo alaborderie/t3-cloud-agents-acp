@@ -173,6 +173,25 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("an answer given while Backstage restarts reaches /reply once it is back, and the thread carries on", { timeout: 15_000 }, async (t) => {
+  const bridge = startBridge({
+    onElicit: () => {
+      fake.restart(1_500);
+      return { action: "accept", content: { "ask-1": "no" } };
+    },
+  });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask during a deploy") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  const agentId = agentIdOf(bridge.updates);
+  const replies = requestsFor(agentId);
+  assert.ok(replies.length >= 2, "the first reply got a 502");
+  for (const r of replies) assert.deepEqual([r.path, r.body], [`/api/cloud-agents/agents/${agentId}/reply`, { questionId: "ask-1", answer: "no" }]);
+  assert.equal(bridge.elicitations.length, 1, "the question is not asked again");
+  assert.match(messageText(bridge.updates), new RegExp(`Cloud agent ${agentId} succeeded`));
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
