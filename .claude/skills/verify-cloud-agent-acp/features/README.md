@@ -27,3 +27,4 @@ This directory lists the user-facing behaviors of the bridge in T3 Code. Read th
 - [stop.md](stop.md): Stop ends the child and stops the cloud agent.
 - [restart.md](restart.md): a T3 restart resumes the child without repeating items.
 - [top-level.md](top-level.md): a normal thread on the Cloud agent provider creates, asks, follows up, links the PR, and stops with no parent thread.
+- [budget.md](budget.md): an agent that costs more than its budget is stopped, and it takes no more messages.

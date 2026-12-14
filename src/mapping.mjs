@@ -223,13 +223,42 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
  */
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
+/** The tolerance hides the rounding error of a sum of costs. @param {number} costUsd @param {number | null} budgetUsd */
+export const isOverBudget = (costUsd, budgetUsd) => budgetUsd !== null && costUsd - budgetUsd > 1e-9;
+
+/** @param {number} amount @param {number} maxDigits */
+const usd = (amount, maxDigits) =>
+  `$${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: maxDigits, useGrouping: false })}`;
+
+/**
+ * "$3.12, over the $2.50 budget". The cost gets more than two decimals only when it would
+ * otherwise read as no more than the budget.
+ * @param {number} costUsd @param {number} budgetUsd
+ */
+export function overBudgetText(costUsd, budgetUsd) {
+  let digits = 2;
+  while (digits < 9 && Number(costUsd.toFixed(digits)) <= budgetUsd) digits++;
+  return `${usd(costUsd, digits)}, over the ${usd(budgetUsd, 9)} budget`;
+}
+
+/**
+ * The line that says the agent went over its budget, or null. An agent can finish before the
+ * stop reaches it, so only a stopped agent reads "stopped at".
+ * @param {AgentStatus} status @param {number} costUsd @param {number | null} budgetUsd
+ */
+export const budgetLine = (status, costUsd, budgetUsd) =>
+  budgetUsd !== null && isOverBudget(costUsd, budgetUsd)
+    ? `Budget: ${status === "stopped" ? "stopped at" : "spent"} ${overBudgetText(costUsd, budgetUsd)}.`
+    : null;
+
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget] the `budgetLine`
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +266,6 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget) lines.push(budget);
   return message(lines.join("\n"));
 }

@@ -5,7 +5,7 @@ description: Prove cloud-agent-acp, the ACP bridge that shows Backstage cloud ag
 
 # Verify cloud-agent-acp
 
-The user surface is T3 Code. A parent thread calls `delegate_task` with `target.providerInstanceId: "cloudAgent"`, and the bridge shows the cloud agent as a child thread. A user can also pick **Cloud agent** in a normal thread, which has no parent. `scripts/t3-proof.mjs` drives the delegated path in a throwaway T3 home, so wrap it. Do not rebuild its steps by hand. It does not drive top-level threads or restart: [features/top-level.md](features/top-level.md) and [features/restart.md](features/restart.md) give those by hand.
+The user surface is T3 Code. A parent thread calls `delegate_task` with `target.providerInstanceId: "cloudAgent"`, and the bridge shows the cloud agent as a child thread. A user can also pick **Cloud agent** in a normal thread, which has no parent. `scripts/t3-proof.mjs` drives the delegated path in a throwaway T3 home, so wrap it. Do not rebuild its steps by hand. It does not drive top-level threads, restart, or the cost budget: [features/top-level.md](features/top-level.md), [features/restart.md](features/restart.md), and [features/budget.md](features/budget.md) give those by hand.
 
 Never touch `~/.t3`, the live T3 service, or port 3773. The proof refuses `--home ~/.t3`.
 
@@ -40,7 +40,7 @@ If a port is held by a process this run did not start, stop. Do not drive or kil
 
 ## Drive
 
-The `--keep` run in Launch already ran every check in [features/](features/README.md) except restart and the top-level thread, and it exits with the number of failed checks. Its PASS lines are also in `evidence/<timestamp>/checks.txt`. A second `node scripts/t3-proof.mjs` is refused while the kept instance holds ports 47811 or 7480, so kill the kept pids first or pass other `--port` and `--fake-port` values.
+The `--keep` run in Launch already ran every check in [features/](features/README.md) except restart, the top-level thread, and the cost budget, and it exits with the number of failed checks. Its PASS lines are also in `evidence/<timestamp>/checks.txt`. A second `node scripts/t3-proof.mjs` is refused while the kept instance holds ports 47811 or 7480, so kill the kept pids first or pass other `--port` and `--fake-port` values.
 
 To drive one step by hand on a kept instance, send JSON tool calls to the parent thread that the script printed:
 
