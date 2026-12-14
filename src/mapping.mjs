@@ -36,7 +36,7 @@
  * @typedef {AgentMessageChunk | AgentThoughtChunk | ToolCallUpdate | ToolCallUpdateUpdate | UsageUpdate} SessionUpdate
  *
  * @typedef {{ status: RunStatus, branch: string, pr_url: string | null, error: string | null }} RunFinished
- * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number, lastStatus?: AgentStatus | null }} StreamState `lastStatus` is the agent's status at `lastSeq`; sessions from before this field have none
+ * @typedef {{ lastSeq: number, lastRun: RunFinished | null, statusError: string | null, costUsd: number, lastStatus: AgentStatus | null }} StreamState `lastStatus` is the agent's status at `lastSeq`
  * @typedef {{ type: "needs_input" } | { type: "terminal", status: AgentStatus }} StreamSignal
  * @typedef {{ state: StreamState, updates: SessionUpdate[], signal: StreamSignal | null }} StepResult
  */

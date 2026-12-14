@@ -201,10 +201,10 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
-   * Whether the agent reached its current status while no bridge followed it, so the stored cost may be too low.
+   * Whether an agent with a budget reached its current status while no bridge followed it, so the stored cost may be too low.
    * @param {Session} session @param {Agent} agent
    */
-  const isBehind = (session, agent) => session.stream.lastStatus !== undefined && session.stream.lastStatus !== agent.status;
+  const isBehind = (session, agent) => session.budgetUsd !== null && session.stream.lastStatus !== agent.status;
 
   /**
    * Shows the events a finished or asking agent produced while no bridge followed it.
@@ -220,6 +220,7 @@ export function createBridge({ config, client, acp }) {
       // Backstage ends the stream of a finished agent, but keeps it open while the agent needs input.
       if (agent.status === "needs_input" && result.signal?.type === "needs_input") return;
     }
+    if (isBehind(session, agent)) throw new Error(`Backstage closed the event stream of cloud agent ${agent.id} early, so its cost is not known and the message was not sent. Send it again.`);
   }
 
   /** T3 lists a PR on a thread only once it is linked; a failed link must not fail the run. */
@@ -299,6 +300,9 @@ export function createBridge({ config, client, acp }) {
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
       await client.message(agent.id, text);
+      // The new run can end in the same status as the last one while T3 is down.
+      session.stream = { ...session.stream, lastStatus: null };
+      store.save(session);
       return follow(session, agent, true, signal);
     }
     note(session, `Cloud agent ${agent.id} is ${agent.status}; Backstage takes a message only between runs, so this one was not sent.\n`);

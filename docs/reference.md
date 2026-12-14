@@ -83,7 +83,7 @@ The budget is the brief's `budget:` line, else `maxCostUsd`. The bridge stores i
 - **Cost.** The bridge compares the budget with its running cost, which is the sum of `cost_usd` over all the agent's `usage` events. A run's cost counts only when its harness reports it. Claude Code reports it once, at the end of the run. OpenCode reports it after each step, and the cost is 0 under an OpenCode Go subscription. Codex reports none, so a budget never stops a Codex agent.
 - **Stop.** The bridge stops the agent once the cost is more than the budget. It tries again if Backstage fails the call, and after a restart. It does this only while it follows the agent, so not while T3 is shut down.
 - **Final message.** It has the line `Budget: stopped at $3.12, over the $2.50 budget.` The line says `finished at` instead when the run ended before the stop reached it. Amounts show more than two decimals when cents do not tell them apart.
-- **Afterwards.** A message or an answer would start another run, so the bridge does not send it to an agent that is over its budget.
+- **Afterwards.** A message or an answer would start another run, so the bridge does not send it to an agent that is over its budget. It first reads the cost of any run that ended while T3 was down. If it cannot read that cost, the prompt fails and nothing is sent.
 
 ## Pull request link
 
