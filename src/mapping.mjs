@@ -224,12 +224,36 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
 /**
+ * An amount in USD with two decimals, or with as many more as `isFaithful` needs.
+ * @param {number} amount @param {(shown: number) => boolean} isFaithful
+ */
+function usd(amount, isFaithful) {
+  let digits = 2;
+  while (digits < 12 && !isFaithful(Number(amount.toFixed(digits)))) digits++;
+  return `$${amount.toFixed(digits)}`;
+}
+
+/**
+ * How far the running cost is over the budget, such as "$3.12, over the $2.50 budget", or null
+ * when it is not over it. A cost of 0.143 over a budget of 0.14 reads "$0.143", so the two
+ * amounts never look equal.
+ * @param {number} costUsd @param {number | null} budgetUsd null for no budget
+ * @returns {string | null}
+ */
+export function budgetOverrun(costUsd, budgetUsd) {
+  // The margin absorbs the rounding error of summing many small costs.
+  if (budgetUsd === null || costUsd - budgetUsd <= 1e-9) return null;
+  return `${usd(costUsd, (shown) => shown > budgetUsd)}, over the ${usd(budgetUsd, (shown) => shown === budgetUsd)} budget`;
+}
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [overrun] what `budgetOverrun` gives for the agent
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, overrun) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +261,6 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (overrun) lines.push(`Budget: stopped at ${overrun}.`);
   return message(lines.join("\n"));
 }

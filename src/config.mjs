@@ -7,9 +7,9 @@ import * as path from "node:path";
 
 /**
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
- * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
- * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
- * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
+ * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string, maxCostUsd?: number }} Config `maxCostUsd` is the budget of an agent whose brief sets none
+ * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string, budgetUsd?: number }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string, maxCostUsd?: number | null }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -43,6 +43,10 @@ export function loadConfig(argv, env) {
   const models = [...TIER_MODELS, ...(raw.models ?? [])];
   const defaultModel = raw.defaultModel ?? "flash";
   if (!models.some((m) => m.id === defaultModel)) throw new Error(`Unknown defaultModel ${defaultModel}`);
+  const maxCostUsd = raw.maxCostUsd ?? undefined;
+  if (maxCostUsd !== undefined && !(Number.isFinite(maxCostUsd) && maxCostUsd > 0)) {
+    throw new Error(`Invalid maxCostUsd ${JSON.stringify(maxCostUsd)} in ${file}: it must be a number of USD above 0`);
+  }
   return {
     backstageUrl,
     token,
@@ -53,6 +57,7 @@ export function loadConfig(argv, env) {
     stateDir:
       raw.stateDir ??
       path.join(env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"), "cloud-agent-acp"),
+    maxCostUsd,
   };
 }
 
@@ -75,7 +80,17 @@ export function userRequest(blocks) {
 }
 
 /**
- * Leading `repo:`, `base:` and `branch:` lines override the defaults and are removed.
+ * Throws on a budget it cannot read: an agent must not start without the limit the user asked for.
+ * @param {string} value
+ */
+function parseBudget(value) {
+  const budget = /^(\d+(\.\d*)?|\.\d+)$/.test(value) ? Number(value) : NaN;
+  if (Number.isFinite(budget) && budget > 0) return budget;
+  throw new Error(`Invalid budget "${value}" in the brief's header: write an amount of USD above 0, such as "budget: 2.50".`);
+}
+
+/**
+ * Leading `repo:`, `base:`, `branch:` and `budget:` lines override the defaults and are removed.
  * @param {string} text @returns {Brief}
  */
 export function parseBrief(text) {
@@ -84,6 +99,11 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
+    const budget = lines[index].match(/^budget:\s*(.*?)\s*$/i);
+    if (budget) {
+      brief.budgetUsd = parseBudget(budget[1]);
+      continue;
+    }
     const header = lines[index].match(/^(repo|base|branch):\s*(\S+)\s*$/i);
     if (!header) break;
     brief[/** @type {"repo" | "base" | "branch"} */ (header[1].toLowerCase())] = header[2];
