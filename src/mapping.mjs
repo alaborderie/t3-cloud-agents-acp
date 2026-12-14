@@ -228,8 +228,9 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {{ costUsd: number, maxCostUsd: number } | null} [budget]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +238,8 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget !== null && budget.costUsd > budget.maxCostUsd) {
+    lines.push(`Budget: stopped at $${budget.costUsd.toFixed(2)}, over the $${budget.maxCostUsd.toFixed(2)} budget.`);
+  }
   return message(lines.join("\n"));
 }

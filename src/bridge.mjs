@@ -19,8 +19,8 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
- * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, maxCostUsd: number | null }} SessionRecord
+ * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null, budgetStopped: boolean }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
 
@@ -58,7 +58,7 @@ function sessionStore(stateDir) {
     save(session) {
       fs.mkdirSync(dir, { recursive: true });
       /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl, maxCostUsd: session.maxCostUsd };
       const tmp = `${file(session.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file(session.id));
@@ -89,6 +89,21 @@ export function createBridge({ config, client, acp }) {
 
   /** @param {Session} session @param {string} text */
   const note = (session, text) => show(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } });
+
+  /** @param {Session} session */
+  const overBudget = (session) => session.maxCostUsd !== null && session.stream.costUsd > session.maxCostUsd;
+
+  /** Stops the cloud agent once its running cost goes over the session's budget. @param {Session} session @param {string} agentId */
+  async function stopForBudget(session, agentId) {
+    if (!overBudget(session) || session.budgetStopped) return;
+    session.budgetStopped = true;
+    try {
+      await client.stop(agentId);
+    } catch (error) {
+      session.budgetStopped = false;
+      process.stderr.write(`cloud-agent-acp budget stop failed: ${/** @type {Error} */ (error).message}\n`);
+    }
+  }
 
   /** @param {string} modelId */
   function modelFields(modelId) {
@@ -146,7 +161,8 @@ export function createBridge({ config, client, acp }) {
    */
   async function follow(session, agent, awaitingRun, signal) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
+    if (overBudget(session)) await stopForBudget(session, agentId);
+    if (agent.status === "needs_input" && !awaitingRun && !overBudget(session)) {
       if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
       awaitingRun = true;
     }
@@ -163,7 +179,9 @@ export function createBridge({ config, client, acp }) {
           awaitingRun = false;
           tailRead = false;
           for (const update of result.updates) show(session, update);
+          if (overBudget(session)) await stopForBudget(session, agentId);
           if (result.signal?.type === "needs_input") {
+            if (overBudget(session)) continue;
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
@@ -203,7 +221,8 @@ export function createBridge({ config, client, acp }) {
   async function finish(session, agent) {
     await linkPullRequest(session, prUrlOf(agent, session.stream.lastRun));
     const error = errorOf(session.stream.statusError, session.stream.lastRun);
-    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError));
+    const budget = session.maxCostUsd !== null ? { costUsd: session.stream.costUsd, maxCostUsd: session.maxCostUsd } : null;
+    show(session, finalSummary(agent, session.stream.lastRun, session.stream.statusError, budget));
     if (agent.status === "failed") {
       throw new RpcError(-32603, `Cloud agent ${agent.id} failed: ${error ?? "see the thread"}`);
     }
@@ -235,6 +254,7 @@ export function createBridge({ config, client, acp }) {
         parent: { source: "t3", label: session.id },
       });
       session.agentId = agent.id;
+      session.maxCostUsd = brief.budget ?? config.maxCostUsd ?? null;
       store.save(session);
       if (signal.aborted) {
         await client.stop(agent.id);
@@ -244,6 +264,10 @@ export function createBridge({ config, client, acp }) {
       return follow(session, agent, false, signal);
     }
     const agent = await client.getAgent(session.agentId);
+    if (overBudget(session)) {
+      await stopForBudget(session, session.agentId);
+      return follow(session, agent, false, signal);
+    }
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
       for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
@@ -309,6 +333,8 @@ export function createBridge({ config, client, acp }) {
             agentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
+            maxCostUsd: null,
+            budgetStopped: false,
             turn: null,
             t3: t3McpEndpoint(params.mcpServers),
           };
@@ -320,7 +346,15 @@ export function createBridge({ config, client, acp }) {
           const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
-          sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
+          sessions.set(id, {
+            ...record,
+            linkedPrUrl: record.linkedPrUrl ?? null,
+            maxCostUsd: record.maxCostUsd ?? null,
+            budgetStopped: false,
+            id,
+            turn: null,
+            t3: t3McpEndpoint(params.mcpServers),
+          });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {
