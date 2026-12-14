@@ -74,6 +74,10 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 
 The final message reads `Cloud agent <id> <status>.`, then `Branch: <branch>` and `PR: <url or none>`. When the agent did not succeed, it also gives `Error: <error>`. The bridge ignores `skills.ready`, `workspace.ready`, `session.started`, and event types it does not know.
 
+## Backstage outages
+
+The bridge retries network errors and 5xx responses every second, up to 30 times, while following events, loading an open question, and posting an answer. Answers from a T3 question form are saved with the session before they are posted. If the bridge restarts during the outage, it posts the saved answers on resume without asking again. A 4xx response fails at once, except a 409 on reply: the bridge reads the agent and treats the reply as sent when the question is no longer open.
+
 ## Pull request link
 
 T3 lists a PR on a thread only once it is linked. A PR URL in the child's messages is not enough. When a run ends with a PR URL, the bridge calls T3's MCP tool `link_pull_request` with `{"url": <url>}`, before it sends the final message. The tool links to the calling thread, which is the child.
