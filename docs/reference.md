@@ -17,7 +17,8 @@
 | `models` | none | `[]` | Extra models: `{id, name, harness, model, effort?}`. |
 | `repo` | none | the folder's `origin` | `owner/name` for every new agent. |
 | `base` | none | the `origin` default branch, else `main` | Base branch for every new agent. |
-| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id and last event seq are kept. |
+| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id, last event seq, cost, and budget are kept. |
+| `maxCostUsd` | none | none, no budget | Cost budget in USD of every new agent, above 0. See [Budget](#budget). |
 
 The bridge fails to start without a URL or a token. The token appears only in the `Authorization: Bearer` header.
 
@@ -32,7 +33,23 @@ The bridge fails to start without a URL or a token. The token appears only in th
 
 ## Brief
 
-The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`. Leading lines `repo: owner/name`, `base: <branch>`, and `branch: <branch>` set those `POST /agents` fields. The bridge removes those lines from the prompt. The `title` is the prompt's first line, cut to 80 characters. The `parent` is `{"source": "t3", "label": <ACP session id>}`.
+The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`. Leading lines `repo: owner/name`, `base: <branch>`, and `branch: <branch>` set those `POST /agents` fields. A leading line `budget: <USD>` sets the agent's [budget](#budget). The bridge removes those lines from the prompt. The `title` is the prompt's first line, cut to 80 characters. The `parent` is `{"source": "t3", "label": <ACP session id>}`.
+
+## Budget
+
+An agent's budget is the `budget:` line of its brief, else `maxCostUsd`, else none. It is set when the agent is created and covers the agent's whole life, including follow-up messages and T3 restarts. A `budget:` value that is not a plain number above 0, such as `$2.50`, fails the prompt before an agent starts.
+
+When the running cost goes over the budget, the bridge calls `POST /agents/:id/stop`. The final message then has the line `Budget: stopped at $3.12, over the $2.50 budget.` If the run ends on its own before the stop reaches it, the line says `finished at` instead. After that, the bridge sends the agent no more messages or answers. To continue, start a new agent.
+
+The budget is only as good as the cost in the `usage` events:
+
+| Harness | Cost it reports | Effect of a budget |
+| --- | --- | --- |
+| OpenCode | after each model step, but 0 under an OpenCode Go subscription | stops the agent during a run; never acts under the subscription |
+| Claude Code | once, at the end of a run | cannot cut a run short; stops follow-up runs |
+| Codex | none | never acts |
+
+The bridge reads the cost while a T3 turn follows the agent. After `session/close`, it checks the budget again at the next prompt.
 
 ## ACP to Backstage
 
@@ -44,6 +61,7 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | first `session/prompt` | `POST /agents`, then `GET /agents/:id/events` |
 | `session/prompt` after the agent finished | `POST /agents/:id/messages` `{text}`, then the event stream |
 | `session/prompt` while the agent needs input | `POST /agents/:id/reply` with the text, once for each open question |
+| `session/prompt` when the agent is over its budget | none. The bridge says that the message was not sent. |
 | `session/prompt` that starts with `Continue where you left off.` | none. The bridge resumes the event stream. |
 | elicitation answer | `POST /agents/:id/reply` `{questionId, answer}`, once for each question |
 | `session/cancel` | `POST /agents/:id/stop` |
@@ -72,7 +90,7 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `agent.status` `failed` | final `agent_message_chunk`, then a JSON-RPC error | failed result delivered to the parent |
 | `agent.status` `stopped` | final `agent_message_chunk`, then `stopReason: cancelled` | cancelled |
 
-The final message reads `Cloud agent <id> <status>.`, then `Branch: <branch>` and `PR: <url or none>`. When the agent did not succeed, it also gives `Error: <error>`. The bridge ignores `skills.ready`, `workspace.ready`, `session.started`, and event types it does not know.
+The final message reads `Cloud agent <id> <status>.`, then `Branch: <branch>` and `PR: <url or none>`. When the agent did not succeed, it also gives `Error: <error>`. When the cost went over the budget, it ends with the [`Budget:` line](#budget). The bridge ignores `skills.ready`, `workspace.ready`, `session.started`, and event types it does not know.
 
 ## Pull request link
 

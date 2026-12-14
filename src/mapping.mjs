@@ -223,13 +223,31 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
  */
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
+/** @param {number} amount @param {(shown: number) => boolean} faithful adds decimals until it holds */
+function usd(amount, faithful) {
+  let digits = 2;
+  while (digits < 9 && !faithful(Number(amount.toFixed(digits)))) digits++;
+  return `$${amount.toFixed(digits)}`;
+}
+
+/**
+ * "$3.12, over the $2.50 budget" once the running cost is over the budget, else null. The
+ * running cost is a float sum, so a cost that only rounding puts above the budget is not over it.
+ * @param {number} costUsd @param {number | null} budgetUsd
+ */
+export function overBudgetText(costUsd, budgetUsd) {
+  if (budgetUsd === null || costUsd - budgetUsd < 1e-9) return null;
+  return `${usd(costUsd, (shown) => shown > budgetUsd)}, over the ${usd(budgetUsd, (shown) => shown === budgetUsd)} budget`;
+}
+
 /**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [overBudget] from `overBudgetText`
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, overBudget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +255,7 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  // A run can end on its own before the stop reaches it.
+  if (overBudget) lines.push(`Budget: ${agent.status === "stopped" ? "stopped" : "finished"} at ${overBudget}.`);
   return message(lines.join("\n"));
 }
