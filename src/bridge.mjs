@@ -51,14 +51,16 @@ const unlessAborted = (promise, signal) =>
 /** A 4xx is Backstage's answer; anything else can be a restart. @param {unknown} error */
 const isRefusal = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
 
-/** Repeats `call` while Backstage is down. @template T @param {AbortSignal} signal @param {() => Promise<T>} call @returns {Promise<T>} */
+/** Repeats `call` while Backstage is down; rejects after Stop, so the caller posts nothing more. @template T @param {AbortSignal} signal @param {() => Promise<T>} call @returns {Promise<T>} */
 async function untilUp(signal, call) {
   for (let failures = 0; ; ) {
     if (signal.aborted) throw new Cancelled();
     try {
-      return await call();
+      const result = await call();
+      if (signal.aborted) throw new Cancelled();
+      return result;
     } catch (error) {
-      if (isRefusal(error) || ++failures > MAX_FAILURES) throw error;
+      if (error instanceof Cancelled || isRefusal(error) || ++failures > MAX_FAILURES) throw error;
     }
     await sleep(RECONNECT_MS, signal);
   }
@@ -148,7 +150,6 @@ export function createBridge({ config, client, acp }) {
     const agent = await untilUp(signal, () => client.getAgent(agentId));
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
-    if (signal.aborted) throw new Cancelled();
     const properties = Object.fromEntries(
       questions.map((q, index) => [
         q.questionId,
