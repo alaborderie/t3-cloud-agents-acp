@@ -19,7 +19,8 @@ import { callT3Tool, t3McpEndpoint } from "./t3-mcp.mjs";
  * @typedef {import("./mapping.mjs").StreamState} StreamState
  * @typedef {import("./mapping.mjs").SessionUpdate} SessionUpdate
  * @typedef {import("./t3-mcp.mjs").T3McpEndpoint} T3McpEndpoint
- * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null }} SessionRecord
+ * @typedef {{ questionId: string, answer: string, attempted: boolean }} PendingReply
+ * @typedef {{ cwd: string, modelId: string, agentId: string | null, stream: StreamState, linkedPrUrl: string | null, pendingReplies: PendingReply[] }} SessionRecord
  * @typedef {SessionRecord & { id: string, turn: AbortController | null, t3: T3McpEndpoint | null }} Session
  * @typedef {{ stopReason: "end_turn" | "cancelled" }} PromptResult
  */
@@ -58,7 +59,14 @@ function sessionStore(stateDir) {
     save(session) {
       fs.mkdirSync(dir, { recursive: true });
       /** @type {SessionRecord} */
-      const record = { cwd: session.cwd, modelId: session.modelId, agentId: session.agentId, stream: session.stream, linkedPrUrl: session.linkedPrUrl };
+      const record = {
+        cwd: session.cwd,
+        modelId: session.modelId,
+        agentId: session.agentId,
+        stream: session.stream,
+        linkedPrUrl: session.linkedPrUrl,
+        pendingReplies: session.pendingReplies,
+      };
       const tmp = `${file(session.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file(session.id));
@@ -99,6 +107,58 @@ export function createBridge({ config, client, acp }) {
   }
 
   /**
+   * @param {Session} session @param {string} agentId @param {AbortSignal} signal
+   */
+  async function deliverReplies(session, agentId, signal) {
+    while (session.pendingReplies.length > 0) {
+      if (signal.aborted) throw new Cancelled();
+      const reply = session.pendingReplies[0];
+      if (reply.attempted) {
+        const agent = await unlessAborted(client.getAgent(agentId), signal);
+        const stillOpen = agent.status === "needs_input" && (agent.openQuestions ?? []).some((q) => q.questionId === reply.questionId);
+        if (!stillOpen) {
+          session.pendingReplies.shift();
+          store.save(session);
+          continue;
+        }
+      }
+      if (signal.aborted) throw new Cancelled();
+      reply.attempted = true;
+      store.save(session);
+      try {
+        await unlessAborted(client.reply(agentId, reply.questionId, reply.answer), signal);
+      } catch (error) {
+        if (error instanceof BackstageError && error.status === 409) {
+          session.pendingReplies.shift();
+          store.save(session);
+          continue;
+        }
+        throw error;
+      }
+      session.pendingReplies.shift();
+      store.save(session);
+    }
+  }
+
+  /**
+   * @param {string} agentId @param {AbortSignal} signal @returns {Promise<Agent>}
+   */
+  async function getAgentWithRetry(agentId, signal) {
+    let failures = 0;
+    for (;;) {
+      try {
+        return await unlessAborted(client.getAgent(agentId), signal);
+      } catch (error) {
+        if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        if (error instanceof BackstageError && error.status >= 400 && error.status < 500) throw error;
+        if (++failures > MAX_STREAM_FAILURES) throw error;
+      }
+      if (signal.aborted) throw new Cancelled();
+      await sleep(RECONNECT_MS, signal);
+    }
+  }
+
+  /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
@@ -130,12 +190,15 @@ export function createBridge({ config, client, acp }) {
     if (!isRecord(response) || response.action !== "accept") return "dismissed";
     /** @type {Record<string, unknown>} */
     const content = isRecord(response.content) ? response.content : {};
+    session.pendingReplies = [];
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
+        session.pendingReplies.push({ questionId: q.questionId, answer: String(answer), attempted: false });
       }
     }
+    store.save(session);
+    await deliverReplies(session, agentId, signal);
     return "answered";
   }
 
@@ -146,14 +209,22 @@ export function createBridge({ config, client, acp }) {
    */
   async function follow(session, agent, awaitingRun, signal) {
     const agentId = agent.id;
-    if (agent.status === "needs_input" && !awaitingRun) {
-      if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
-      awaitingRun = true;
-    }
+    let checkQuestions = agent.status === "needs_input" && !awaitingRun;
     let failures = 0;
     let tailRead = false;
     for (;;) {
       try {
+        if (session.pendingReplies.length > 0) {
+          await deliverReplies(session, agentId, signal);
+          awaitingRun = true;
+          checkQuestions = false;
+          failures = 0;
+        } else if (checkQuestions) {
+          if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
+          awaitingRun = true;
+          checkQuestions = false;
+          failures = 0;
+        }
         for await (const envelope of client.events(agentId, session.stream.lastSeq, signal)) {
           const result = step(session.stream, envelope);
           if (result.state === session.stream) continue;
@@ -164,8 +235,10 @@ export function createBridge({ config, client, acp }) {
           tailRead = false;
           for (const update of result.updates) show(session, update);
           if (result.signal?.type === "needs_input") {
+            checkQuestions = true;
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
+            checkQuestions = false;
           } else if (result.signal?.type === "terminal") {
             return finish(session, await client.getAgent(agentId));
           }
@@ -243,10 +316,11 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await getAgentWithRetry(session.agentId, signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      session.pendingReplies = (agent.openQuestions ?? []).map((q) => ({ questionId: q.questionId, answer: text, attempted: false }));
+      if (session.pendingReplies.length > 0) store.save(session);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {
@@ -276,6 +350,10 @@ export function createBridge({ config, client, acp }) {
   /** T3's Stop sends session/cancel; it stops the cloud agent, not only the turn. */
   async function cancel(/** @type {Session} */ session) {
     session.turn?.abort();
+    if (session.pendingReplies.length > 0) {
+      session.pendingReplies = [];
+      store.save(session);
+    }
     if (session.agentId === null) return;
     note(session, `Stopping cloud agent ${session.agentId}.\n`);
     try {
@@ -309,6 +387,7 @@ export function createBridge({ config, client, acp }) {
             agentId: null,
             stream: initialStreamState(),
             linkedPrUrl: null,
+            pendingReplies: [],
             turn: null,
             t3: t3McpEndpoint(params.mcpServers),
           };
@@ -320,7 +399,14 @@ export function createBridge({ config, client, acp }) {
           const id = params.sessionId;
           const record = store.load(id);
           if (!record) throw new RpcError(-32602, `Unknown session ${id}`);
-          sessions.set(id, { ...record, linkedPrUrl: record.linkedPrUrl ?? null, id, turn: null, t3: t3McpEndpoint(params.mcpServers) });
+          sessions.set(id, {
+            ...record,
+            linkedPrUrl: record.linkedPrUrl ?? null,
+            pendingReplies: record.pendingReplies ?? [],
+            id,
+            turn: null,
+            t3: t3McpEndpoint(params.mcpServers),
+          });
           return { models: models(record.modelId) };
         }
         case "session/set_model": {

@@ -17,7 +17,7 @@
 | `models` | none | `[]` | Extra models: `{id, name, harness, model, effort?}`. |
 | `repo` | none | the folder's `origin` | `owner/name` for every new agent. |
 | `base` | none | the `origin` default branch, else `main` | Base branch for every new agent. |
-| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id and last event seq are kept. |
+| `stateDir` | none | `$XDG_STATE_HOME/cloud-agent-acp`, else `~/.local/state/cloud-agent-acp` | Where each session's agent id, last event seq, and pending answers to open questions are kept. Pending answers survive bridge restarts and brief Backstage outages. |
 
 The bridge fails to start without a URL or a token. The token appears only in the `Authorization: Bearer` header.
 
@@ -43,10 +43,10 @@ The bridge sends the body of T3's `<user_request>` block as the agent's `prompt`
 | `session/new` | none. The bridge stores a new session with no agent. |
 | first `session/prompt` | `POST /agents`, then `GET /agents/:id/events` |
 | `session/prompt` after the agent finished | `POST /agents/:id/messages` `{text}`, then the event stream |
-| `session/prompt` while the agent needs input | `POST /agents/:id/reply` with the text, once for each open question |
-| `session/prompt` that starts with `Continue where you left off.` | none. The bridge resumes the event stream. |
-| elicitation answer | `POST /agents/:id/reply` `{questionId, answer}`, once for each question |
-| `session/cancel` | `POST /agents/:id/stop` |
+| `session/prompt` while the agent needs input | `POST /agents/:id/reply` with the text, once for each open question. Answers are stored with the session and retried across brief Backstage outages and bridge restarts. |
+| `session/prompt` that starts with `Continue where you left off.` | none except retrying `GET /agents/:id` during a Backstage outage and sending any stored pending answers. The bridge resumes the event stream. |
+| elicitation answer | `POST /agents/:id/reply` `{questionId, answer}`, once for each question. Answers are stored with the session before sending and retried across brief Backstage outages and bridge restarts. |
+| `session/cancel` | `POST /agents/:id/stop`. Pending answers are discarded. |
 | `session/load` | none. The bridge reads the stored session. The next prompt resumes with `?after=<last seq>`. |
 | `session/set_model` | none. The bridge rejects an unknown model id and stores the id for the session's next agent. A session that already has an agent keeps that agent's model. |
 | `session/set_mode` | none. The bridge returns an empty result. |
