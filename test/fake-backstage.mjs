@@ -48,6 +48,7 @@ export async function startFakeBackstage(options = {}) {
   /** @type {Map<string, any>} */
   const agents = new Map();
   let nextAgent = 1;
+  let down = false;
 
   /** @param {any} agent @param {any} event */
   function publish(agent, event) {
@@ -205,6 +206,7 @@ export async function startFakeBackstage(options = {}) {
     const recorded = { method: req.method ?? "GET", path: url.pathname + url.search, body: body ?? null };
     requests.push(recorded);
     options.onRequest?.(recorded);
+    if (down) return send(res, 502, { error: "bad_gateway" });
     if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "unauthorized" });
 
     const route = url.pathname.replace(/^\/api\/cloud-agents/, "");
@@ -268,6 +270,13 @@ export async function startFakeBackstage(options = {}) {
     token,
     requests,
     control,
+    /** @param {number} ms */
+    async restart(ms) {
+      down = true;
+      for (const agent of agents.values()) for (const close of agent.closers) close();
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      down = false;
+    },
     close: () =>
       new Promise((resolve) => {
         for (const agent of agents.values()) {

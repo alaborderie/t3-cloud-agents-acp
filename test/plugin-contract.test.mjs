@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -525,6 +525,89 @@ test("needs_input with two open questions asks both and posts both answers befor
   );
   assert.equal(openedAfterReplies, 2, "the next run is followed only after both answers, as the plugin waits for a complete set");
   assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+const question = (/** @type {string} */ runId, /** @type {string} */ text) => ({ questionId: "ask-1", runId, question: text, options: [] });
+
+test("an answer whose 502 hid a success is not posted to a later run's question with the same id", async (t) => {
+  // The runner numbers questions from ask-1 in every run (runner/src/run.ts).
+  let open = [question("run-1", "Which branch prefix?")];
+  /** @type {string[]} */
+  const answers = [];
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input" }),
+    getAgent: async () => agentView({ status: open.length ? "needs_input" : "succeeded", openQuestions: open }),
+    reply: async (/** @type {string} */ id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      answers.push(`${open[0].question} ${answer}`);
+      if (open[0].runId === "run-2") return void (open = []);
+      open = [question("run-2", "Which file name?")];
+      throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+    },
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after) {
+      if (after < 2) {
+        yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply" });
+        yield env(2, "run-2", { type: "agent.status", status: "needs_input" });
+      }
+      yield env(3, "run-3", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, stateDir } = scriptedBridge({
+    client,
+    onElicit: (params) => ({ action: "accept", content: { "ask-1": params.message === "Which branch prefix?" ? "feat" : "fix.ts" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask in two runs") }), { stopReason: "end_turn" });
+  assert.deepEqual(answers, ["Which branch prefix? feat", "Which file name? fix.ts"]);
+});
+
+test("a 409 for a repeated answer means the first post arrived, and the turn carries on", async (t) => {
+  let posts = 0;
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input" }),
+    getAgent: async () => {
+      const firstPostStored = posts === 2;
+      return firstPostStored ? agentView({ status: "succeeded" }) : agentView({ status: "needs_input", openQuestions: [question("run-1", "Which branch prefix?")] });
+    },
+    reply: async (/** @type {string} */ id) => {
+      if (++posts === 1) throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+      throw new BackstageError("POST", `/agents/${id}/reply`, 409, "Question ask-1 already has an answer");
+    },
+    events: async function* () {
+      yield env(1, "run-2", { type: "agent.status", status: "succeeded" });
+    },
+  };
+  const { bridge, stateDir } = scriptedBridge({ client, onElicit: () => ({ action: "accept", content: { "ask-1": "feat" } }) });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  assert.deepEqual(await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask once") }), { stopReason: "end_turn" });
+  assert.equal(posts, 2);
+});
+
+test("an answer that Backstage never takes fails the turn instead of leaving it open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const client = {
+    createAgent: async () => agentView({ status: "running" }),
+    getAgent: async () => agentView({ status: "needs_input", openQuestions: [question("run-1", "Which branch prefix?")] }),
+    reply: async (/** @type {string} */ id) => {
+      throw new BackstageError("POST", `/agents/${id}/reply`, 502, "Bad Gateway");
+    },
+    events: async function* (/** @type {string} */ id, /** @type {number} */ after) {
+      if (after < 1) yield env(1, "run-1", { type: "agent.status", status: "needs_input" });
+      await new Promise(() => {});
+    },
+  };
+  const { bridge, stateDir } = scriptedBridge({ client, onElicit: () => ({ action: "accept", content: { "ask-1": "feat" } }) });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  /** @type {Error | undefined} */
+  let failure;
+  bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Never back") }).catch((error) => (failure = error));
+  for (let i = 0; i < 200 && !failure; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.runAll();
+  }
+  assert.match(failure?.message ?? "the turn is still open", /\/reply returned 502/);
 });
 
 // ---------------------------------------------------------------------------

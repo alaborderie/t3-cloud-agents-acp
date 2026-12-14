@@ -173,6 +173,37 @@ test("a question reaches T3, the answer goes to /reply, and the final message ha
   await bridge.stop();
 });
 
+test("an answer given while Backstage restarts reaches the agent, and the thread carries on", { timeout: 15_000 }, async (t) => {
+  const bridge = startBridge({
+    onElicit: () => {
+      const restarted = fake.restart(1_500);
+      t.after(() => restarted);
+      return { action: "accept", content: { "ask-1": "no" } };
+    },
+  });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  const result = await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask during a deploy") });
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(bridge.elicitations.length, 1, "the user answers once");
+  const replies = requestsFor(agentIdOf(bridge.updates));
+  assert.ok(replies.length > 1, "the first reply met the restart");
+  assert.deepEqual(replies.at(-1)?.body, { questionId: "ask-1", answer: "no" });
+  assert.match(messageText(bridge.updates), /PR: .*pull\/3$/);
+});
+
+test("an answer sent as a message while Backstage restarts reaches the agent", { timeout: 15_000 }, async (t) => {
+  const bridge = startBridge({ onElicit: () => ({ action: "cancel" }) });
+  t.after(bridge.stop);
+  const sessionId = await bridge.open();
+  await bridge.request("session/prompt", { sessionId, prompt: prompt("Ask, then deploy") });
+  const restarted = fake.restart(1_500);
+  t.after(() => restarted);
+  assert.deepEqual(await bridge.request("session/prompt", { sessionId, prompt: prompt("Keep it") }), { stopReason: "end_turn" });
+  assert.deepEqual(requestsFor(agentIdOf(bridge.updates)).at(-1)?.body, { questionId: "ask-1", answer: "Keep it" });
+  assert.match(messageText(bridge.updates), /PR: .*pull\/3$/);
+});
+
 test("Stop sends POST /stop and ends the turn as cancelled", async () => {
   const bridge = startBridge();
   const sessionId = await bridge.open();
