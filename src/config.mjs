@@ -7,9 +7,9 @@ import * as path from "node:path";
 
 /**
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
- * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
- * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
- * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
+ * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, maxCostUsd?: number, stateDir: string }} Config
+ * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string, budgetUsd?: number }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, maxCostUsd?: number, stateDir?: string }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -21,6 +21,9 @@ export const TIER_MODELS = [
 
 /** @param {string} file */
 const readTrimmed = (file) => fs.readFileSync(file, "utf8").trim();
+
+/** @param {unknown} value @returns {value is number} */
+const isBudget = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 
 /**
  * Reads `--config <file>`, else $CLOUD_AGENT_ACP_CONFIG, else ~/.config/cloud-agent-acp/config.json.
@@ -43,6 +46,9 @@ export function loadConfig(argv, env) {
   const models = [...TIER_MODELS, ...(raw.models ?? [])];
   const defaultModel = raw.defaultModel ?? "flash";
   if (!models.some((m) => m.id === defaultModel)) throw new Error(`Unknown defaultModel ${defaultModel}`);
+  if (raw.maxCostUsd !== undefined && !isBudget(raw.maxCostUsd)) {
+    throw new Error(`maxCostUsd in ${file} must be a number of USD above 0, not ${JSON.stringify(raw.maxCostUsd)}`);
+  }
   return {
     backstageUrl,
     token,
@@ -50,6 +56,7 @@ export function loadConfig(argv, env) {
     defaultModel,
     repo: raw.repo ?? null,
     base: raw.base ?? null,
+    maxCostUsd: raw.maxCostUsd,
     stateDir:
       raw.stateDir ??
       path.join(env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"), "cloud-agent-acp"),
@@ -75,7 +82,9 @@ export function userRequest(blocks) {
 }
 
 /**
- * Leading `repo:`, `base:` and `branch:` lines override the defaults and are removed.
+ * Leading `repo:`, `base:`, `branch:` and `budget:` lines override the defaults and are removed.
+ * A `budget:` line with an amount the bridge cannot read throws, so the agent never runs without
+ * the limit the user asked for.
  * @param {string} text @returns {Brief}
  */
 export function parseBrief(text) {
@@ -84,9 +93,17 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
-    const header = lines[index].match(/^(repo|base|branch):\s*(\S+)\s*$/i);
+    // The second pattern catches an amount with a unit, such as `budget: 2.50 USD`.
+    const header = lines[index].match(/^(repo|base|branch|budget):\s*(\S+)\s*$/i) ?? lines[index].match(/^(budget):\s*([$\d].*)$/i);
     if (!header) break;
-    brief[/** @type {"repo" | "base" | "branch"} */ (header[1].toLowerCase())] = header[2];
+    const key = /** @type {"repo" | "base" | "branch" | "budget"} */ (header[1].toLowerCase());
+    if (key === "budget") {
+      const budgetUsd = Number(header[2]);
+      if (!isBudget(budgetUsd)) throw new Error(`Cannot read "${lines[index].trim()}": write the budget as a number of USD above 0, such as "budget: 2.50".`);
+      brief.budgetUsd = budgetUsd;
+    } else {
+      brief[key] = header[2];
+    }
   }
   brief.prompt = lines.slice(index).join("\n").trim();
   return brief;

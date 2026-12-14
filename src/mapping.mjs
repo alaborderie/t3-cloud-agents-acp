@@ -224,12 +224,31 @@ export const prUrlOf = (agent, lastRun) => agent.prUrl ?? lastRun?.pr_url ?? nul
 export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?? null;
 
 /**
+ * Compares at 9 decimals, so that float noise in a sum of costs (0.1 + 0.2) is not over the budget.
+ * @param {number} costUsd @param {number | null} budgetUsd no budget when null
+ */
+export const isOverBudget = (costUsd, budgetUsd) => budgetUsd !== null && Number(costUsd.toFixed(9)) > budgetUsd;
+
+/**
+ * The final message's line for an agent that went over its budget, else null. It shows cents, or
+ * more decimals when cents would hide the budget's value or that the cost is above it.
+ * @param {number} costUsd @param {number | null} budgetUsd
+ */
+export function budgetLine(costUsd, budgetUsd) {
+  if (budgetUsd === null || !isOverBudget(costUsd, budgetUsd)) return null;
+  let digits = 2;
+  while (digits < 9 && (Number(budgetUsd.toFixed(digits)) !== budgetUsd || Number(costUsd.toFixed(digits)) <= budgetUsd)) digits++;
+  return `Budget: stopped at $${costUsd.toFixed(digits)}, over the $${budgetUsd.toFixed(digits)} budget.`;
+}
+
+/**
  * The last message of the turn, which T3 delivers to the parent thread as the result.
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {string | null} [budget] the `budgetLine`
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budget) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +256,6 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budget) lines.push(budget);
   return message(lines.join("\n"));
 }

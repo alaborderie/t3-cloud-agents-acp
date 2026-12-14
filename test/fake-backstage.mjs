@@ -6,7 +6,8 @@
 // run after the answer replays the harness's success stream, which ends with a PR URL. A
 // brief that contains "scenario: success" skips the question. A brief that contains
 // "scenario: runner-pr" drops the agent's `gh pr create` call from every stream, as when the
-// runner opens the PR, so only run.finished carries the PR URL. POST /stop cancels the run
+// runner opens the PR, so only run.finished carries the PR URL. A brief that contains
+// "scenario: costly" makes every usage event cost $1.04. POST /stop cancels the run
 // being replayed. Every request is printed as one JSON line, without the Authorization header.
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -84,6 +85,7 @@ export async function startFakeBackstage(options = {}) {
       if (!raw) return;
       const event = { ...raw, run_id: run.id };
       for (const key of ["repo", "branch"]) if (key in event) event[key] = agent[key];
+      if (event.type === "usage" && agent.costly) event.cost_usd = 1.04;
       if (event.type === "question") questions.set(event.question_id, event);
       publish(agent, event);
       if (event.type === "run.finished") {
@@ -181,6 +183,7 @@ export async function startFakeBackstage(options = {}) {
       prUrl: null,
       parent: body.parent ?? null,
       runnerOpensPr: /scenario:\s*runner-pr/i.test(body.prompt),
+      costly: /scenario:\s*costly/i.test(body.prompt),
       events: [],
       listeners: new Set(),
       closers: new Set(),
