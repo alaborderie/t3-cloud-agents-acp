@@ -1,5 +1,4 @@
 // @ts-check
-// Pure translation from Backstage agent events to ACP session updates.
 
 /**
  * Backstage agent events, as docs/reference.md and test/fixtures/streams show them. Runner
@@ -228,8 +227,9 @@ export const errorOf = (statusError, lastRun) => statusError ?? lastRun?.error ?
  * @param {{ id: string, status: AgentStatus, branch?: string, prUrl?: string | null }} agent
  * @param {RunFinished | null} lastRun
  * @param {string | null} [statusError]
+ * @param {{ costUsd: number, budgetUsd: number } | null} [budgetStop]
  */
-export function finalSummary(agent, lastRun, statusError) {
+export function finalSummary(agent, lastRun, statusError, budgetStop = null) {
   const prUrl = prUrlOf(agent, lastRun);
   const branch = agent.branch ?? lastRun?.branch;
   const error = errorOf(statusError, lastRun);
@@ -237,5 +237,10 @@ export function finalSummary(agent, lastRun, statusError) {
   if (branch) lines.push(`Branch: ${branch}`);
   lines.push(`PR: ${prUrl ?? "none"}`);
   if (agent.status !== "succeeded" && error) lines.push(`Error: ${error}`);
+  if (budgetStop) {
+    lines.push(
+      `Budget: stopped at $${budgetStop.costUsd.toFixed(2)}, over the $${budgetStop.budgetUsd.toFixed(2)} budget.`,
+    );
+  }
   return message(lines.join("\n"));
 }

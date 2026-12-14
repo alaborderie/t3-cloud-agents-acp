@@ -1,5 +1,4 @@
 // @ts-check
-// Bridge configuration, the brief T3 sends, and the target repository.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -7,9 +6,9 @@ import * as path from "node:path";
 
 /**
  * @typedef {{ id: string, name: string, tier?: string, harness?: string, model?: string, effort?: string }} ModelChoice
- * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string }} Config
- * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string }} Brief
- * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string }} ConfigFile the user's config.json
+ * @typedef {{ backstageUrl: string, token: string, models: ModelChoice[], defaultModel: string, repo: string | null, base: string | null, stateDir: string, maxCostUsd?: number | null }} Config
+ * @typedef {{ prompt: string, repo?: string, base?: string, branch?: string, budgetUsd?: number }} Brief
+ * @typedef {{ backstageUrl?: string, token?: string, tokenFile?: string, models?: ModelChoice[], defaultModel?: string, repo?: string, base?: string, stateDir?: string, maxCostUsd?: number }} ConfigFile the user's config.json
  */
 
 /** @type {ModelChoice[]} */
@@ -43,6 +42,14 @@ export function loadConfig(argv, env) {
   const models = [...TIER_MODELS, ...(raw.models ?? [])];
   const defaultModel = raw.defaultModel ?? "flash";
   if (!models.some((m) => m.id === defaultModel)) throw new Error(`Unknown defaultModel ${defaultModel}`);
+  const rawMaxCostUsd = /** @type {unknown} */ (raw.maxCostUsd);
+  let maxCostUsd = null;
+  if (rawMaxCostUsd !== undefined && rawMaxCostUsd !== null) {
+    if (typeof rawMaxCostUsd !== "number" || !Number.isFinite(rawMaxCostUsd) || rawMaxCostUsd < 0) {
+      throw new Error(`Invalid maxCostUsd ${JSON.stringify(rawMaxCostUsd)} in ${file}: must be a finite number >= 0`);
+    }
+    maxCostUsd = rawMaxCostUsd;
+  }
   return {
     backstageUrl,
     token,
@@ -53,6 +60,7 @@ export function loadConfig(argv, env) {
     stateDir:
       raw.stateDir ??
       path.join(env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"), "cloud-agent-acp"),
+    maxCostUsd,
   };
 }
 
@@ -75,7 +83,7 @@ export function userRequest(blocks) {
 }
 
 /**
- * Leading `repo:`, `base:` and `branch:` lines override the defaults and are removed.
+ * Leading `repo:`, `base:`, `branch:` and `budget:` lines override the defaults and are removed.
  * @param {string} text @returns {Brief}
  */
 export function parseBrief(text) {
@@ -84,7 +92,17 @@ export function parseBrief(text) {
   const lines = text.split("\n");
   let index = 0;
   for (; index < lines.length; index++) {
-    const header = lines[index].match(/^(repo|base|branch):\s*(\S+)\s*$/i);
+    const line = lines[index];
+    if (/^budget:/i.test(line)) {
+      const value = line.slice(line.indexOf(":") + 1).trim();
+      const budgetUsd = value === "" ? NaN : Number(value);
+      if (!Number.isFinite(budgetUsd) || budgetUsd < 0) {
+        throw new Error(`Invalid budget line "${line}": budget must be a finite number >= 0`);
+      }
+      brief.budgetUsd = budgetUsd;
+      continue;
+    }
+    const header = line.match(/^(repo|base|branch):\s*(\S+)\s*$/i);
     if (!header) break;
     brief[/** @type {"repo" | "base" | "branch"} */ (header[1].toLowerCase())] = header[2];
   }
