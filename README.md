@@ -26,11 +26,12 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 	{
 		"backstageUrl": "https://backstage.antoinelaborderie.com",
 		"tokenFile": "/home/jarvis/.config/cloud-agent-acp/token",
-		"defaultModel": "flash"
+		"defaultModel": "flash",
+		"maxCostUsd": 5
 	}
 	```
 
-	The bridge reads the token from the file and sends it only in the `Authorization` header. It never prints the token.
+	The bridge reads the token from the file and sends it only in the `Authorization` header. It never prints the token. Set `maxCostUsd` to stop every new agent once its running cost goes over that many USD; leave it out for no budget.
 
 4. Add the provider in T3. In **Settings → Providers → Add provider**, select **Show more**, then **Local ACP command**. Use these values:
 
@@ -65,13 +66,13 @@ It needs Node 22.23.5 or later and has no runtime dependencies. It changes no T3
 4. Answer blocking questions in the thread's T3 question form. Each answer starts a new Kubernetes Job on the same cloud branch.
 5. After the agent finishes, send a follow-up in the same thread. It starts another run on that branch and can update the same PR.
 
-The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message.
+The project folder can be the main checkout or a T3 worktree. The bridge resolves the repository from that folder's `origin`, not its directory name. Leading `repo:`, `base:`, and `branch:` lines override the target for the first message. A leading `budget: 2.50` line sets that agent's USD cost budget and wins over `maxCostUsd` in the config.
 
 T3 keeps the thread and its ACP session id. The bridge persists the Backstage agent id and event cursor on Jarvis, so reloading the ACP session follows the same agent without replaying tool items. The cloud Job exits between runs. Neither T3 Code nor T3 Connect runs in the cluster.
 
 While a T3 turn is active, use T3's queued-message control for a follow-up. Backstage rejects `/messages` during an active cloud run. If an ACP prompt reaches the bridge while that agent is still running, the bridge reports that the message was not sent and keeps following the run. Resend it after the run ends.
 
-The final message gives the agent id, branch, and PR URL. The bridge also links the PR to the thread. **Stop** stops the cloud agent.
+The final message gives the agent id, branch, and PR URL. The bridge also links the PR to the thread. **Stop** stops the cloud agent. When the running cost goes over the budget, the bridge stops the cloud agent and ends the final message with `Budget: stopped at $3.12, over the $2.50 budget.` with the real amounts.
 
 ## Launch a cloud agent from a parent thread
 
@@ -85,7 +86,7 @@ The parent thread's agent calls `delegate_task` itself, so the child nests under
 }
 ```
 
-- **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. The bridge removes those lines from the brief.
+- **Repository.** The bridge takes the GitHub `origin` remote of the thread's folder and its default branch. To use another repository, start the brief with header lines such as `repo: owner/name`, `base: main`, or `branch: feat/x`. A `budget: 2.50` header line sets that agent's USD cost budget over the config's `maxCostUsd`. The bridge removes those lines from the brief.
 - **Questions.** A question arrives in the parent thread as a wake message. Read it with `t3_pending_request` action `read`, and answer with action `respond`. The bridge posts each answer to `POST /agents/:id/reply`, and the cloud agent continues on the same branch.
 - **Stop.** Call `task_cancel` with the task id, or use Stop in the parent's relationships panel. The bridge calls `POST /agents/:id/stop`.
 - **Result.** When the cloud agent finishes, the parent thread gets the child's last message. It reads `Cloud agent <id> succeeded.`, then `Branch: <branch>` and `PR: <url>`. The PR is linked to the child thread, so `list_thread_pull_requests` with the child's `threadId` returns it.
