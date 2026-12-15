@@ -126,6 +126,11 @@ test("the final message carries the status, branch and PR URL", () => {
   );
 });
 
+test("the final message includes the budget stop line", () => {
+  const summary = /** @type {any} */ (finalSummary({ id: "ag_3", status: "stopped" }, null, null, { costUsd: 3.12, limitUsd: 2.5 }));
+  assert.match(summary.content.text, /\nBudget: stopped at \$3\.12, over the \$2\.50 budget\./);
+});
+
 test("a cancelled run's final message gives the error", () => {
   const { state } = run(envelopes("opencode-cancelled"));
   const summary = /** @type {any} */ (finalSummary({ id: "ag_2", status: "stopped" }, state.lastRun));
