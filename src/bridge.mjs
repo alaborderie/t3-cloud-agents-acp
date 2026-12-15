@@ -98,12 +98,58 @@ export function createBridge({ config, client, acp }) {
     return { harness: choice.harness, model: choice.model, ...(choice.effort ? { effort: choice.effort } : {}) };
   }
 
+  /** @param {unknown} error */
+  const permanent = (error) => error instanceof BackstageError && error.status >= 400 && error.status < 500;
+
+  /**
+   * Retries a Backstage read or write until Backstage is back after a restart.
+   * @template T @param {AbortSignal} signal @param {() => Promise<T>} action @returns {Promise<T>}
+   */
+  async function whenBackstageIsUp(signal, action) {
+    for (;;) {
+      if (signal.aborted) throw new Cancelled();
+      try {
+        return await action();
+      } catch (error) {
+        if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        if (permanent(error)) throw error;
+        await sleep(RECONNECT_MS, signal);
+      }
+    }
+  }
+
+  /** @param {string} agentId @param {AbortSignal} signal */
+  const readAgent = (agentId, signal) => whenBackstageIsUp(signal, () => client.getAgent(agentId));
+
+  /**
+   * Posts one answer. A 409 means an earlier reply may already have been accepted before its
+   * response was lost to the restart, so check whether the question is still open first.
+   * @param {string} agentId @param {string} questionId @param {string} answer @param {AbortSignal} signal
+   */
+  async function reply(agentId, questionId, answer, signal) {
+    for (;;) {
+      if (signal.aborted) throw new Cancelled();
+      try {
+        await client.reply(agentId, questionId, answer);
+        return;
+      } catch (error) {
+        if (signal.aborted || error instanceof Cancelled) throw new Cancelled();
+        if (error instanceof BackstageError && error.status === 409) {
+          const agent = await readAgent(agentId, signal);
+          if (!(agent.openQuestions ?? []).some((q) => q.questionId === questionId)) return;
+        }
+        if (permanent(error)) throw error;
+        await sleep(RECONNECT_MS, signal);
+      }
+    }
+  }
+
   /**
    * Shows the open questions as one T3 question and posts each answer.
    * @returns {Promise<"answered" | "dismissed">}
    */
   async function ask(/** @type {Session} */ session, /** @type {string} */ agentId, /** @type {AbortSignal} */ signal) {
-    const agent = await client.getAgent(agentId);
+    const agent = await readAgent(agentId, signal);
     const questions = agent.openQuestions ?? [];
     if (questions.length === 0) return "answered";
     if (signal.aborted) throw new Cancelled();
@@ -133,7 +179,7 @@ export function createBridge({ config, client, acp }) {
     for (const q of questions) {
       const answer = content[q.questionId];
       if (answer !== undefined && answer !== null && String(answer).trim()) {
-        await client.reply(agentId, q.questionId, String(answer));
+        await reply(agentId, q.questionId, String(answer), signal);
       }
     }
     return "answered";
@@ -167,10 +213,10 @@ export function createBridge({ config, client, acp }) {
             if ((await ask(session, agentId, signal)) === "dismissed") return waiting(session, agentId);
             awaitingRun = true;
           } else if (result.signal?.type === "terminal") {
-            return finish(session, await client.getAgent(agentId));
+            return finish(session, await readAgent(agentId, signal));
           }
         }
-        const latest = await client.getAgent(agentId);
+        const latest = await readAgent(agentId, signal);
         if (TERMINAL_STATUSES.has(latest.status) && !awaitingRun) {
           if (tailRead) return finish(session, latest);
           tailRead = true;
@@ -243,10 +289,10 @@ export function createBridge({ config, client, acp }) {
       note(session, `Cloud agent ${agent.id} created for ${repo} (base ${base}).\n`);
       return follow(session, agent, false, signal);
     }
-    const agent = await client.getAgent(session.agentId);
+    const agent = await readAgent(session.agentId, signal);
     if (text.startsWith(RESUME_PROMPT)) return follow(session, agent, false, signal);
     if (agent.status === "needs_input") {
-      for (const q of agent.openQuestions ?? []) await client.reply(agent.id, q.questionId, text);
+      for (const q of agent.openQuestions ?? []) await reply(agent.id, q.questionId, text, signal);
       return follow(session, agent, true, signal);
     }
     if (TERMINAL_STATUSES.has(agent.status)) {

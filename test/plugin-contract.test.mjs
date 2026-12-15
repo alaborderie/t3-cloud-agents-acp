@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 
-import { backstageClient } from "../src/backstage.mjs";
+import { BackstageError, backstageClient } from "../src/backstage.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 const TOKEN = "cat_audit";
@@ -581,4 +581,179 @@ test("a newer plugin-decided failure's error wins over an earlier run.finished e
   assert.doesNotMatch(final, /the first run was stopped/, "an earlier run's error is not reused");
   assert.match(final, /Error: Could not create the Job: jobs\.batch is forbidden/);
   assert.match(error.message, /Could not create the Job: jobs\.batch is forbidden/);
+});
+
+
+// ---------------------------------------------------------------------------
+// 4. A Backstage restart during a question or its answer.
+
+test("a 502 on POST /reply after the form answer is retried once Backstage is back, and the turn finishes", { timeout: 5_000 }, async (t) => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  let answered = false;
+  let replyAttempts = 0;
+  let resolveAnswered = (/** @type {void} */ _) => {};
+  const answeredPromise = new Promise((resolve) => (resolveAnswered = () => resolve(undefined)));
+  const question = { questionId: "ask-1", runId: "run-1", question: "Delete README.md?", options: ["yes", "no"] };
+  const client = {
+    createAgent: async () => agentView({ status: "running", openQuestions: [] }),
+    getAgent: async () =>
+      agentView({ status: answered ? "succeeded" : "needs_input", openQuestions: answered ? [] : [question] }),
+    reply: async (/** @type {string} */ _id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      replyAttempts += 1;
+      if (replyAttempts === 1) throw new BackstageError("POST", `/agents/${AGENT}/reply`, 502, "Bad Gateway");
+      assert.equal(questionId, "ask-1");
+      assert.equal(answer, "no");
+      answered = true;
+      resolveAnswered();
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      yield env(1, "run-1", { type: "agent.run_started", runId: "run-1", reason: "initial", ts });
+      yield env(2, "run-1", { type: "agent.status", status: "needs_input", ts });
+      if (!answered) await answeredPromise;
+      yield env(3, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply", ts });
+      yield env(4, "run-2", { type: "assistant.message", text: "Kept README.md.", parent_call_id: null, ts });
+      yield env(5, "run-2", { type: "agent.status", status: "succeeded", ts });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask first") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1, "the answer already given in T3 is not asked again");
+  assert.equal(replyAttempts, 2, "the failed reply is retried");
+  assert.match(messageText(updates), /Kept README\.md\./);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("a 502 while reading the open question is retried and the question still reaches T3", { timeout: 5_000 }, async (t) => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  let answered = false;
+  let reads = 0;
+  let resolveAnswered = (/** @type {void} */ _) => {};
+  const answeredPromise = new Promise((resolve) => (resolveAnswered = () => resolve(undefined)));
+  const question = { questionId: "ask-1", runId: "run-1", question: "Delete README.md?", options: ["yes", "no"] };
+  const client = {
+    createAgent: async () => agentView({ status: "running", openQuestions: [] }),
+    getAgent: async () => {
+      if (!answered && ++reads === 1) throw new BackstageError("GET", `/agents/${AGENT}`, 502, "Bad Gateway");
+      return agentView({ status: answered ? "succeeded" : "needs_input", openQuestions: answered ? [] : [question] });
+    },
+    reply: async () => {
+      answered = true;
+      resolveAnswered();
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      yield env(1, "run-1", { type: "agent.run_started", runId: "run-1", reason: "initial", ts });
+      yield env(2, "run-1", { type: "agent.status", status: "needs_input", ts });
+      if (!answered) await answeredPromise;
+      yield env(3, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply", ts });
+      yield env(4, "run-2", { type: "agent.status", status: "succeeded", ts });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask first") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1, "the question is still shown after the failed read");
+  assert.equal(elicitations[0].requestedSchema.properties["ask-1"].description, "Delete README.md?");
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+test("a 502 answering an open question with a prompt is retried and the turn finishes", { timeout: 5_000 }, async (t) => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  let answered = false;
+  let replyAttempts = 0;
+  let resolveAnswered = (/** @type {void} */ _) => {};
+  const answeredPromise = new Promise((resolve) => (resolveAnswered = () => resolve(undefined)));
+  const question = { questionId: "ask-1", runId: "run-1", question: "Delete README.md?", options: ["yes", "no"] };
+  const client = {
+    createAgent: async () => agentView({ status: "needs_input", openQuestions: [question] }),
+    getAgent: async () =>
+      agentView({ status: answered ? "succeeded" : "needs_input", openQuestions: answered ? [] : [question] }),
+    reply: async (/** @type {string} */ _id, /** @type {string} */ questionId, /** @type {string} */ answer) => {
+      replyAttempts += 1;
+      if (replyAttempts === 1) throw new BackstageError("POST", `/agents/${AGENT}/reply`, 502, "Bad Gateway");
+      assert.equal(questionId, "ask-1");
+      assert.equal(answer, "no");
+      answered = true;
+      resolveAnswered();
+      return agentView({ status: "running" });
+    },
+    events: async function* () {
+      if (!answered) await answeredPromise;
+      yield env(1, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply", ts });
+      yield env(2, "run-2", { type: "agent.status", status: "succeeded", ts });
+    },
+  };
+  const { bridge, updates, stateDir } = scriptedBridge({ client, onElicit: () => ({ action: "cancel" }) });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const first = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask first") });
+  assert.deepEqual(first, { stopReason: "end_turn" });
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("no") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(replyAttempts, 2, "the failed reply is retried");
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
+});
+
+
+test("a reply accepted before a 502 is not lost when the retry gets 409", { timeout: 5_000 }, async (t) => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  let accepted = false;
+  let finished = false;
+  let replyAttempts = 0;
+  let resolveRetry = (/** @type {void} */ _) => {};
+  const retryAttempted = new Promise((resolve) => (resolveRetry = () => resolve(undefined)));
+  const question = { questionId: "ask-1", runId: "run-1", question: "Delete README.md?", options: ["yes", "no"] };
+  const client = {
+    createAgent: async () => agentView({ status: "running", openQuestions: [] }),
+    getAgent: async () =>
+      agentView({
+        status: finished ? "succeeded" : accepted ? "running" : "needs_input",
+        openQuestions: accepted ? [] : [question],
+      }),
+    reply: async (/** @type {string} */ _id, /** @type {string} */ _questionId, /** @type {string} */ _answer) => {
+      replyAttempts += 1;
+      if (replyAttempts === 1) {
+        accepted = true;
+        throw new BackstageError("POST", `/agents/${AGENT}/reply`, 502, "Bad Gateway");
+      }
+      resolveRetry();
+      throw new BackstageError("POST", `/agents/${AGENT}/reply`, 409, '{"error":"no_such_open_question"}');
+    },
+    events: async function* () {
+      yield env(1, "run-1", { type: "agent.run_started", runId: "run-1", reason: "initial", ts });
+      yield env(2, "run-1", { type: "agent.status", status: "needs_input", ts });
+      if (replyAttempts < 2) await retryAttempted;
+      yield env(3, "run-2", { type: "agent.run_started", runId: "run-2", reason: "reply", ts });
+      yield env(4, "run-2", { type: "assistant.message", text: "Kept README.md.", parent_call_id: null, ts });
+      finished = true;
+      yield env(5, "run-2", { type: "agent.status", status: "succeeded", ts });
+    },
+  };
+  const { bridge, elicitations, updates, stateDir } = scriptedBridge({
+    client,
+    onElicit: () => ({ action: "accept", content: { "ask-1": "no" } }),
+  });
+  t.after(() => removeState(stateDir));
+  const { sessionId } = /** @type {any} */ (await bridge.onRequest("session/new", { cwd: stateDir }));
+  const result = await bridge.onRequest("session/prompt", { sessionId, prompt: prompt("Ask first") });
+
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  assert.equal(elicitations.length, 1);
+  assert.equal(replyAttempts, 2);
+  assert.match(messageText(updates), /Cloud agent ag_audit succeeded\./);
 });
